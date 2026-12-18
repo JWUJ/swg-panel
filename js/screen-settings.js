@@ -5249,6 +5249,9 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
    traffic moves back by itself once it works again; with none working, its kill-switch decides as before. Chained pickers — the
    order is the position, and the next appears once one is chosen. The list is this exit's own: a backup's own backups are not
    followed, so two exits may back each other up. Only exits this panel creates take part (the server refuses the rest). */
+const seg = (on, label, pick) => html`<button type="button" role="radio" aria-checked=${on} class=${"seg" + (on ? " on" : "")}
+  onClick=${pick}>${label}</button>`;
+
 const Z2_PRESETS = [
   { value: "balanced", label: "Balanced (TLS + QUIC)" },
   { value: "youtube_quic", label: "YouTube & QUIC (TLS disorder + QUIC fake)" },
@@ -5282,10 +5285,10 @@ function Zapret2ExitFields({ node, ex, v, set }) {
   };
   return html`<div>
     <div class="field"><label>${T("Strategy mode")}</label>
-      <div class="seg">
+      <div class="segrow wtr"><span class="wtr-g" role="radiogroup" aria-label=${T("Strategy mode")}>
         ${seg(z2.mode !== "custom", T("Preset"), () => setZ2({ mode: "preset", preset: z2.preset || "balanced" }))}
         ${seg(z2.mode === "custom", T("Custom args"), () => setZ2({ mode: "custom" }))}
-      </div>
+      </span></div>
     </div>
     ${z2.mode !== "custom"
       ? html`<div class="field"><label>${T("Preset")}</label>
@@ -5347,8 +5350,6 @@ function WarpTransport({ node, v, ex, set, live }) {
   // there and back is no change: the stored transport comes back with its kind, and the dial source is left alone (the
   // server blanks it for MASQUE) — or a round trip saved a field the operator never touched (review F3)
   const back = k => exitProv(ex) === k ? { transport: ex.transport } : {};
-  const seg = (on, label, pick) => html`<button type="button" role="radio" aria-checked=${on} class=${"seg" + (on ? " on" : "")}
-    onClick=${pick}>${label}</button>`;
   const colo = live.provider === "warp-masque" ? String(live.colo || "") : "";
   return html`<div class="field"><label>${T("Transport")}</label>
     <div class="segrow wtr">
