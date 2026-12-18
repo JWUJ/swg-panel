@@ -13,10 +13,15 @@ Features:
     payment; admins (admin_ids) get the hidden Admin Panel Mini App.
 """
 
+import base64
 import datetime
+import http.client
 import json
 import os
 import signal
+import socket
+import ssl
+import struct
 import sys
 import time
 import urllib.error
@@ -108,28 +113,192 @@ class PanelClient:
             return 503, {"ok": False, "error": str(e)}
 
 
+def _parse_proxy_url(raw):
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if "://" not in s:
+        s = "socks5://" + s
+    u = urllib.parse.urlparse(s)
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("socks5", "socks5h", "http", "https"):
+        return None
+    if not u.hostname or not u.port:
+        return None
+    return {
+        "scheme": "socks5" if scheme.startswith("socks5") else "http",
+        "host": u.hostname,
+        "port": int(u.port),
+        "user": urllib.parse.unquote(u.username or ""),
+        "pass": urllib.parse.unquote(u.password or ""),
+    }
+
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise OSError("unexpected EOF from proxy")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_connect(proxy, dst_host, dst_port, timeout):
+    sock = socket.create_connection((proxy["host"], proxy["port"]), timeout=timeout)
+    try:
+        user, pw = proxy.get("user") or "", proxy.get("pass") or ""
+        if user:
+            sock.sendall(b"\x05\x02\x00\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
+        ver, method = _recv_exact(sock, 2)
+        if ver != 5:
+            raise OSError(f"bad SOCKS version: {ver}")
+        if method == 2 and user:
+            ub, pb = user.encode("utf-8"), pw.encode("utf-8")
+            sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+            aver, astatus = _recv_exact(sock, 2)
+            if aver != 1 or astatus != 0:
+                raise OSError("SOCKS5 authentication failed")
+        elif method != 0:
+            raise OSError(f"SOCKS5 unsupported auth method: {method}")
+        hb = dst_host.encode("idna")
+        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", int(dst_port)))
+        rver, rep, _rsv, atyp = _recv_exact(sock, 4)
+        if rver != 5 or rep != 0:
+            raise OSError(f"SOCKS5 connect failed (rep={rep})")
+        if atyp == 1:
+            _recv_exact(sock, 6)
+        elif atyp == 4:
+            _recv_exact(sock, 18)
+        elif atyp == 3:
+            alen = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, alen + 2)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _http_connect(proxy, dst_host, dst_port, timeout):
+    sock = socket.create_connection((proxy["host"], proxy["port"]), timeout=timeout)
+    try:
+        lines = [f"CONNECT {dst_host}:{dst_port} HTTP/1.1", f"Host: {dst_host}:{dst_port}"]
+        user, pw = proxy.get("user") or "", proxy.get("pass") or ""
+        if user:
+            cred = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+            lines.append(f"Proxy-Authorization: Basic {cred}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf and len(buf) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        status_line = buf.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        if " 200 " not in status_line:
+            raise OSError(f"HTTP proxy CONNECT failed: {status_line}")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _post_via_proxy(url, data, headers, proxy, timeout):
+    u = urllib.parse.urlparse(url)
+    host = u.hostname
+    port = u.port or (443 if u.scheme == "https" else 80)
+    path = u.path + (f"?{u.query}" if u.query else "")
+    if proxy["scheme"] == "socks5":
+        sock = _socks5_connect(proxy, host, port, timeout)
+    else:
+        sock = _http_connect(proxy, host, port, timeout)
+    try:
+        if u.scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.sock = sock
+        conn.request("POST", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", "replace")
+        return resp.status, body
+    finally:
+        with __import__("contextlib").suppress(Exception):
+            sock.close()
+
+
 class TgApi:
     def __init__(self, token, api_base="https://api.telegram.org"):
         self.token = token
-        self.api_base = api_base.rstrip("/")
+        self.api_base = (api_base or "https://api.telegram.org").rstrip("/")
+        self.routes = [None]
+        self._route_idx = 0
+
+    def set_routing(self, cfg):
+        base = (cfg.get("api_base") or "").strip().rstrip("/")
+        self.api_base = base or "https://api.telegram.org"
+        mode = (cfg.get("proxy_mode") or "auto").lower()
+        p_url = _parse_proxy_url(cfg.get("proxy_url") or os.environ.get("SWG_TG_PROXY") or os.environ.get("HTTPS_PROXY") or "")
+        exits = []
+        sel_id = cfg.get("proxy_exit") or ""
+        for ex in (cfg.get("socks5_exits") or []):
+            p = {"scheme": "socks5", "host": ex["host"], "port": int(ex["port"]),
+                 "user": ex.get("user") or "", "pass": ex.get("pass") or "", "label": ex.get("id")}
+            if ex.get("id") == sel_id:
+                exits.insert(0, p)
+            else:
+                exits.append(p)
+        routes = []
+        if mode == "direct":
+            routes = [None]
+        elif mode == "proxy":
+            routes = [p_url] if p_url else [None]
+        elif mode == "exit":
+            routes = exits or ([p_url] if p_url else [None])
+        else:  # auto: direct -> configured proxy -> panel socks5 exits
+            routes = [None]
+            if p_url:
+                routes.append(p_url)
+            routes.extend(exits)
+        if routes != self.routes:
+            self.routes = routes
+            self._route_idx = 0
+
+    def _call_once(self, url, data, route, timeout):
+        headers = {"Content-Type": "application/json"}
+        if route is None:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        return _post_via_proxy(url, data, headers, route, timeout)
 
     def call(self, method, params=None, timeout=35):
         url = f"{self.api_base}/bot{self.token}/{method}"
         data = json.dumps(params or {}).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                res = json.loads(resp.read().decode("utf-8") or "{}")
+        n = len(self.routes)
+        for step in range(n):
+            idx = (self._route_idx + step) % n
+            route = self.routes[idx]
+            try:
+                status, raw = self._call_once(url, data, route, timeout)
+                if status >= 400:
+                    _log(f"Telegram API {method} HTTP {status}: {raw[:200]}")
+                    return None
+                res = json.loads(raw or "{}")
+                if idx != self._route_idx:
+                    self._route_idx = idx
+                    _log(f"switched Telegram outbound route to {route.get('host') + ':' + str(route.get('port')) if route else 'direct'}")
                 return res.get("result") if res.get("ok") else None
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
-            _log(f"Telegram API {method} HTTP {e.code}: {body[:200]}")
-            return None
-        except Exception as e:
-            _log(f"Telegram API {method} error: {e}")
-            return None
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", "replace")
+                _log(f"Telegram API {method} HTTP {e.code}: {body[:200]}")
+                return None
+            except Exception as e:
+                if step == n - 1:
+                    _log(f"Telegram API {method} error: {e}")
+        return None
 
 
 def _fmt_date(ts):
@@ -562,6 +731,7 @@ def main():
                     if tg is None or tg.token != tok:
                         tg = TgApi(tok)
                         commands_set = False
+                    tg.set_routing(cfg)
                 else:
                     tg = None
             else:

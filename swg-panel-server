@@ -22804,6 +22804,7 @@ PANEL_SETTINGS_DEFAULTS = {
                       "languages": {"enabled": ["en"], "default": "en"}},
     "telegram": {"enabled": False, "bot_token": "", "admin_ids": [], "payment_provider_token": "",
                  "allow_manual_pay": True, "manual_pay_text": "", "support_text": "",
+                 "proxy_mode": "auto", "proxy_url": "", "proxy_exit": "", "api_base": "",
                  "tariffs": [], "promo_codes": [], "internal_secret": ""},
     # ── Access & TLS: how the panel and swg-sub are reached, and the ONE cert config both derive from ──
     # panel/sub each: public url (+ optional base path), the bind IP, and the port. tls is shared — the
@@ -32395,9 +32396,15 @@ def api(method, path, qs, body, deps):
         tg = dict(prev)
         if "enabled" in body:
             tg["enabled"] = bool(body["enabled"])
-        for k in ("bot_token", "payment_provider_token"):
+        for k in ("bot_token", "payment_provider_token", "proxy_url"):
             if k in body and isinstance(body[k], str) and body[k] != "__KEEP__":
                 tg[k] = body[k].strip()
+        if "proxy_mode" in body and body["proxy_mode"] in ("auto", "direct", "proxy", "exit"):
+            tg["proxy_mode"] = body["proxy_mode"]
+        if "proxy_exit" in body and isinstance(body["proxy_exit"], str):
+            tg["proxy_exit"] = body["proxy_exit"].strip()[:120]
+        if "api_base" in body and isinstance(body["api_base"], str):
+            tg["api_base"] = body["api_base"].strip().rstrip("/")[:300]
         if "allow_manual_pay" in body:
             tg["allow_manual_pay"] = bool(body["allow_manual_pay"])
         for k in ("manual_pay_text", "support_text"):
@@ -38794,6 +38801,10 @@ def _tg_public_view(ps):
         "allow_manual_pay": raw.get("allow_manual_pay", True) is not False,
         "manual_pay_text": raw.get("manual_pay_text") or "",
         "support_text": raw.get("support_text") or "",
+        "proxy_mode": raw.get("proxy_mode") or "auto",
+        "proxy_url_set": bool(raw.get("proxy_url")),
+        "proxy_exit": raw.get("proxy_exit") or "",
+        "api_base": raw.get("api_base") or "",
         "tariffs": list(raw.get("tariffs") or []),
         "promo_codes": [{"code": p.get("code"), "days": p.get("days"), "tariff_id": p.get("tariff_id") or "",
                          "max_uses": p.get("max_uses", 1), "uses": p.get("uses", 0)}
@@ -38952,6 +38963,29 @@ def _tg_create_peer_for_user(deps, uid, unlock_key, target, title):
     return peer, None
 
 
+def _tg_socks5_exits(nodes):
+    out = []
+    for nid, n in sorted((nodes or {}).items()):
+        if not isinstance(n, dict):
+            continue
+        for eid, ex in sorted((n.get("exits") or {}).items()):
+            if not isinstance(ex, dict) or ex.get("enabled") is False:
+                continue
+            sk = ex.get("socks")
+            if isinstance(sk, dict) and sk.get("host") and sk.get("port"):
+                out.append({
+                    "id": f"{nid}/{eid}",
+                    "node": nid,
+                    "node_name": n.get("name") or nid,
+                    "label": ex.get("label") or eid,
+                    "host": sk["host"],
+                    "port": int(sk["port"]),
+                    "user": sk.get("user") or "",
+                    "pass": sk.get("pass") or "",
+                })
+    return out
+
+
 def tg_api_handle(method, path, qs, body, deps):
     roster_path = deps["roster_path"]
     nodes = nodes_load(deps["nodes_path"])
@@ -38967,6 +39001,11 @@ def tg_api_handle(method, path, qs, body, deps):
             "allow_manual_pay": tg.get("allow_manual_pay", True) is not False,
             "manual_pay_text": tg.get("manual_pay_text") or "",
             "support_text": tg.get("support_text") or "",
+            "proxy_mode": tg.get("proxy_mode") or "auto",
+            "proxy_url": tg.get("proxy_url") or "",
+            "proxy_exit": tg.get("proxy_exit") or "",
+            "api_base": tg.get("api_base") or "",
+            "socks5_exits": _tg_socks5_exits(nodes),
             "tariffs": list(tg.get("tariffs") or []),
             "promo_codes": [{"code": p.get("code"), "days": p.get("days"), "tariff_id": p.get("tariff_id") or "",
                              "max_uses": p.get("max_uses", 1), "uses": p.get("uses", 0)}
