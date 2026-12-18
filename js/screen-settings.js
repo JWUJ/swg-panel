@@ -769,6 +769,10 @@ export function TelegramSettings() {
   const [allowManual, setAllowManual] = useState(tg0().allow_manual_pay !== false);
   const [manualText, setManualText] = useState(tg0().manual_pay_text || "");
   const [supportText, setSupportText] = useState(tg0().support_text || "");
+  const [proxyMode, setProxyMode] = useState(tg0().proxy_mode || "auto");
+  const [proxyUrl, setProxyUrl] = useState("");
+  const [proxyExit, setProxyExit] = useState(tg0().proxy_exit || "");
+  const [apiBase, setApiBase] = useState(tg0().api_base || "");
   const [tariffs, setTariffs] = useState(tg0().tariffs || []);
   const [promos, setPromos] = useState(tg0().promo_codes || []);
   const [saving, setSaving] = useState(false);
@@ -786,6 +790,15 @@ export function TelegramSettings() {
   const [pCode, setPCode] = useState("");
   const [pDays, setPDays] = useState("7");
   const [pUses, setPUses] = useState("10");
+
+  const exitOpts = [];
+  for (const n of (Store.nodes || [])) {
+    for (const [eid, ex] of Object.entries(n.exits || {})) {
+      if (ex && ex.provider === "socks5" && ex.enabled !== false) {
+        exitOpts.push({ value: `${n.id}/${eid}`, label: `${n.name || n.id} · ${ex.label || eid}` });
+      }
+    }
+  }
 
   const targetOpts = [];
   for (const n of (Store.nodes || [])) {
@@ -831,6 +844,10 @@ export function TelegramSettings() {
       allow_manual_pay: allowManual,
       manual_pay_text: manualText,
       support_text: supportText,
+      proxy_mode: proxyMode,
+      proxy_url: proxyUrl.trim() || "__KEEP__",
+      proxy_exit: proxyExit,
+      api_base: apiBase.trim(),
       tariffs,
       promo_codes: promos,
     };
@@ -839,7 +856,7 @@ export function TelegramSettings() {
     if (!r || !r.ok) return toast(srvText(r) || T("Failed"), "err");
     Store.panelSettings = { ...(Store.panelSettings || {}), telegram: r.data };
     bus.emit();
-    setBotToken(""); setProvToken("");
+    setBotToken(""); setProvToken(""); setProxyUrl("");
     toast(T("Saved"), "ok");
   };
 
@@ -866,6 +883,26 @@ export function TelegramSettings() {
         <input value=${manualText} onInput=${e => setManualText(e.target.value)} placeholder=${T("Payment details or instructions sent to client")}/></div>
       <div class="field"><label>${T("Support message")}</label>
         <input value=${supportText} onInput=${e => setSupportText(e.target.value)} placeholder="@your_support"/></div>
+    </div>
+
+    <div class="seclabel">${T("Outbound connection (Proxy / Exit)")}</div>
+    <div class="grid2" style="gap:10px">
+      <div class="field"><label>${T("Route mode")}</label>
+        <select value=${proxyMode} onChange=${e => setProxyMode(e.target.value)}>
+          <option value="auto">${T("Auto (direct → proxy / SOCKS5 exits)")}</option>
+          <option value="exit">${T("Panel SOCKS5 exit")}</option>
+          <option value="proxy">${T("Custom proxy (SOCKS5 / HTTP)")}</option>
+          <option value="direct">${T("Direct only")}</option>
+        </select></div>
+      <div class="field"><label>${T("SOCKS5 exit on node")}</label>
+        <select value=${proxyExit} onChange=${e => setProxyExit(e.target.value)}>
+          <option value="">${exitOpts.length ? T("Any available SOCKS5 exit") : T("No SOCKS5 exits configured")}</option>
+          ${exitOpts.map(o => html`<option value=${o.value}>${o.label}</option>`)}
+        </select></div>
+      <div class="field"><label>${T("Custom Proxy URL")} ${c.proxy_url_set ? html`<span class="faint">(${T("set")})</span>` : null}</label>
+        <input type="password" value=${proxyUrl} onInput=${e => setProxyUrl(e.target.value)} placeholder=${c.proxy_url_set ? "•••••••• (unchanged)" : "socks5://user:pass@host:port"} autocomplete="off"/></div>
+      <div class="field"><label>${T("Custom Bot API URL (optional)")}</label>
+        <input value=${apiBase} onInput=${e => setApiBase(e.target.value)} placeholder="https://api.telegram.org"/></div>
     </div>
 
     <div class="seclabel">${T("Tariffs")}</div>
