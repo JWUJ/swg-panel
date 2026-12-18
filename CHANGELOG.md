@@ -3,6 +3,19 @@
 All notable user-facing changes to **swgPanel**. This file starts at `1.3.11-beta`;
 earlier releases predate the changelog — see the git history. · Русский: [CHANGELOG.ru.md](CHANGELOG.ru.md)
 
+## [1.8.14-beta] — 2026-12-18
+
+### Added
+
+- **Telegram bot (`swg-tg`) and Mini App WebView.** Standalone pure-Python stdlib bot service with tariff
+  storefront, native Telegram Payments (Telegram Stars `XTR` and external `provider_token`), manual payment requests
+  with admin approval, promo codes, automated user/peer provisioning, self-service server/device management, and
+  `swg-sub` WebView integration. Admin Mini App access is hidden from clients and authenticated seamlessly via
+  `Telegram.WebApp.initData` HMAC-SHA256 for configured `admin_ids`.
+- **Rawline HTTPS subscription feed.** Added Rawline subscription feed support with settings toggle and QR modal on
+  the subscription page.
+- **zapret2 (`nfqws2`) DPI-bypass exit provider.** Added `zapret2` exit provider with presets and isolated auto-tune.
+
 ## [1.8.13-beta] — 2026-12-17
 
 ### Added
