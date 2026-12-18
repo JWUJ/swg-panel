@@ -760,6 +760,149 @@ export function IntegrationsSettings() {
   </div>`;
 }
 
+export function TelegramSettings() {
+  const tg0 = () => ((Store.panelSettings || {}).telegram) || {};
+  const [enabled, setEnabled] = useState(!!tg0().enabled);
+  const [botToken, setBotToken] = useState("");
+  const [provToken, setProvToken] = useState("");
+  const [adminIds, setAdminIds] = useState((tg0().admin_ids || []).join(", "));
+  const [allowManual, setAllowManual] = useState(tg0().allow_manual_pay !== false);
+  const [manualText, setManualText] = useState(tg0().manual_pay_text || "");
+  const [supportText, setSupportText] = useState(tg0().support_text || "");
+  const [tariffs, setTariffs] = useState(tg0().tariffs || []);
+  const [promos, setPromos] = useState(tg0().promo_codes || []);
+  const [saving, setSaving] = useState(false);
+
+  // New tariff draft
+  const [tName, setTName] = useState("");
+  const [tDays, setTDays] = useState("30");
+  const [tStars, setTStars] = useState("100");
+  const [tFiat, setTFiat] = useState("0");
+  const [tDev, setTDev] = useState("3");
+  const [tVol, setTVol] = useState("0");
+  const [tTarget, setTTarget] = useState("");
+
+  // New promo draft
+  const [pCode, setPCode] = useState("");
+  const [pDays, setPDays] = useState("7");
+  const [pUses, setPUses] = useState("10");
+
+  const targetOpts = [];
+  for (const n of (Store.nodes || [])) {
+    for (const ifn of Object.keys(n.interfaces || {})) {
+      targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn}` });
+    }
+    for (const ifn of Object.keys(n.wdtt || {})) targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn} (WDTT)` });
+    for (const ifn of Object.keys(n.csqtt || {})) targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn} (CSQTT)` });
+  }
+
+  const addTariff = () => {
+    if (!tName.trim()) return;
+    const parts = (tTarget || (targetOpts[0] && targetOpts[0].value) || "").split("|");
+    const tgts = parts.length === 2 && parts[0] && parts[1] ? [{ node: parts[0], iface: parts[1] }] : [];
+    setTariffs([...tariffs, {
+      id: "t_" + Date.now().toString(36),
+      name: tName.trim(),
+      days: parseInt(tDays, 10) || 30,
+      price_stars: parseInt(tStars, 10) || 0,
+      price_fiat: parseInt(tFiat, 10) || 0,
+      currency: "RUB",
+      max_devices: parseInt(tDev, 10) || 3,
+      volume_gb: parseInt(tVol, 10) || 0,
+      targets: tgts,
+    }]);
+    setTName("");
+  };
+
+  const addPromo = () => {
+    const c = pCode.trim().toUpperCase();
+    if (!c) return;
+    setPromos([...promos, { code: c, days: parseInt(pDays, 10) || 7, max_uses: parseInt(pUses, 10) || 1, uses: 0 }]);
+    setPCode("");
+  };
+
+  const save = async () => {
+    setSaving(true);
+    const body = {
+      enabled,
+      bot_token: botToken.trim() || "__KEEP__",
+      payment_provider_token: provToken.trim() || "__KEEP__",
+      admin_ids: adminIds,
+      allow_manual_pay: allowManual,
+      manual_pay_text: manualText,
+      support_text: supportText,
+      tariffs,
+      promo_codes: promos,
+    };
+    const r = await api.telegramSave(body);
+    setSaving(false);
+    if (!r || !r.ok) return toast(srvText(r) || T("Failed"), "err");
+    Store.panelSettings = { ...(Store.panelSettings || {}), telegram: r.data };
+    bus.emit();
+    setBotToken(""); setProvToken("");
+    toast(T("Saved"), "ok");
+  };
+
+  const c = tg0();
+  return html`<div class="card" style="margin-top:14px">
+    <div class="seclabel turnhead" style="margin-top:0">${T("Telegram Bot")}<span class="grow"></span>
+      <${Switch} on=${enabled} title=${T("Enable Telegram bot (swg-tg)")} onChange=${setEnabled}/></div>
+    <p class="hint" style="margin:0 0 12px">${T("Run swg-tg for client subscriptions, Telegram Stars / card payments, and hidden admin Mini App access.")}</p>
+
+    <div class="grid2" style="gap:10px">
+      <div class="field"><label>${T("Bot Token")} ${c.bot_token_set ? html`<span class="faint">(${T("set")})</span>` : null}</label>
+        <input type="password" value=${botToken} onInput=${e => setBotToken(e.target.value)} placeholder=${c.bot_token_set ? "•••••••• (unchanged)" : "123456:ABC-..."} autocomplete="off"/></div>
+      <div class="field"><label>${T("Admin Telegram IDs")}</label>
+        <input value=${adminIds} onInput=${e => setAdminIds(e.target.value)} placeholder="123456789, 987654321"/></div>
+      <div class="field"><label>${T("Payment Provider Token (optional)")} ${c.provider_token_set ? html`<span class="faint">(${T("set")})</span>` : null}</label>
+        <input type="password" value=${provToken} onInput=${e => setProvToken(e.target.value)} placeholder=${c.provider_token_set ? "•••••••• (unchanged)" : T("Blank = Telegram Stars only")} autocomplete="off"/></div>
+      <div class="field" style="display:flex;align-items:center;gap:10px;padding-top:20px">
+        <${Switch} on=${allowManual} onChange=${setAllowManual}/>
+        <span>${T("Allow manual payment requests (admin approval in bot)")}</span></div>
+    </div>
+
+    <div class="grid2" style="gap:10px;margin-top:8px">
+      <div class="field"><label>${T("Manual payment instructions")}</label>
+        <input value=${manualText} onInput=${e => setManualText(e.target.value)} placeholder=${T("Payment details or instructions sent to client")}/></div>
+      <div class="field"><label>${T("Support message")}</label>
+        <input value=${supportText} onInput=${e => setSupportText(e.target.value)} placeholder="@your_support"/></div>
+    </div>
+
+    <div class="seclabel">${T("Tariffs")}</div>
+    ${tariffs.length ? html`<div class="toklist" style="margin-bottom:8px">${tariffs.map((t, idx) => html`<div class="tokrow" key=${t.id || idx}>
+      <div class="tokrow-main"><span class="tokrow-label">${t.name}</span>
+        <span class="tokrow-meta">${t.days}d · ⭐${t.price_stars || 0} · ${t.price_fiat || 0} ${t.currency || "RUB"} · ${t.max_devices || 3} dev${t.volume_gb ? ` · ${t.volume_gb} GB` : ""}</span></div>
+      <button class="btn btn-mini btn-danger" onClick=${() => setTariffs(tariffs.filter((_, i) => i !== idx))}><${Ic} i="trash"/></button></div>`)}</div>` : null}
+    <div class="tok-add" style="flex-wrap:wrap;gap:6px">
+      <input style="flex:1;min-width:110px" value=${tName} onInput=${e => setTName(e.target.value)} placeholder=${T("Name (e.g. Month)")}/>
+      <input style="width:65px" type="number" value=${tDays} onInput=${e => setTDays(e.target.value)} title=${T("Days")} placeholder="30d"/>
+      <input style="width:75px" type="number" value=${tStars} onInput=${e => setTStars(e.target.value)} title=${T("Stars")} placeholder="Stars"/>
+      <input style="width:75px" type="number" value=${tFiat} onInput=${e => setTFiat(e.target.value)} title=${T("Fiat price")} placeholder="RUB"/>
+      <input style="width:65px" type="number" value=${tDev} onInput=${e => setTDev(e.target.value)} title=${T("Max devices")} placeholder="Dev"/>
+      <input style="width:65px" type="number" value=${tVol} onInput=${e => setTVol(e.target.value)} title=${T("Volume GB (0 = unlimited)")} placeholder="GB"/>
+      ${targetOpts.length ? html`<select style="max-width:180px" value=${tTarget || targetOpts[0].value} onChange=${e => setTTarget(e.target.value)}>
+        ${targetOpts.map(o => html`<option value=${o.value}>${o.label}</option>`)}</select>` : null}
+      <button class="btn btn-mini" onClick=${addTariff}><${Ic} i="plus"/> ${T("Add")}</button>
+    </div>
+
+    <div class="seclabel">${T("Promo codes")}</div>
+    ${promos.length ? html`<div class="toklist" style="margin-bottom:8px">${promos.map((p, idx) => html`<div class="tokrow" key=${p.code + idx}>
+      <div class="tokrow-main"><span class="tokrow-label"><code>${p.code}</code></span>
+        <span class="tokrow-meta">${p.days}d · ${p.uses || 0}/${p.max_uses || 1}</span></div>
+      <button class="btn btn-mini btn-danger" onClick=${() => setPromos(promos.filter((_, i) => i !== idx))}><${Ic} i="trash"/></button></div>`)}</div>` : null}
+    <div class="tok-add" style="gap:6px">
+      <input style="flex:1" value=${pCode} onInput=${e => setPCode(e.target.value)} placeholder="PROMO2026"/>
+      <input style="width:70px" type="number" value=${pDays} onInput=${e => setPDays(e.target.value)} title=${T("Days")}/>
+      <input style="width:70px" type="number" value=${pUses} onInput=${e => setPUses(e.target.value)} title=${T("Max uses")}/>
+      <button class="btn btn-mini" onClick=${addPromo}><${Ic} i="plus"/> ${T("Add")}</button>
+    </div>
+
+    <div style="margin-top:14px;display:flex;justify-content:flex-end">
+      <button class="btn btn-primary" disabled=${saving} onClick=${save}>${saving ? T("Saving…") : T("Save Telegram settings")}</button>
+    </div>
+  </div>`;
+}
+
 // Cloudflare's proxy only connects back to origin HTTPS on this fixed port set (everything else is
 // unreachable behind the orange cloud). A bundled snapshot of CF's published IP ranges (v4 + v6) for the
 // copy-list — it changes rarely; the panel never fetches it live.
@@ -2503,6 +2646,7 @@ export function PanelSettingsScreen() {
   const subCfg = ps.subscriptions || {};
   const [subsOn, setSubsOn] = useState(!!subCfg.enabled);
   const [autoGen, setAutoGen] = useState(!!subCfg.auto_generate);   // auto-mint a subscription link for each new user
+  const [rawlineSubOn, setRawlineSubOn] = useState(!!subCfg.rawline_enabled);
   const subLangCfg = (subCfg.languages && typeof subCfg.languages === "object") ? subCfg.languages : {};
   const [subLangs, setSubLangs] = useState((subLangCfg.enabled && subLangCfg.enabled.length) ? [...subLangCfg.enabled] : ["en"]);
   const [subLangDef, setSubLangDef] = useState(subLangCfg.default || "en");
@@ -2619,7 +2763,7 @@ export function PanelSettingsScreen() {
         custom_lists_enabled: customEnabled,
         geo_update: { every_days: Math.max(0, Math.min(30, parseInt(guEvery) || 0)), at: guAt },
         store_configs: sc === "off" ? "off" : "encrypted",
-        subscriptions: { enabled: subsOn, auto_generate: autoGen,   // base_url + serve now live in Access & TLS (access.sub/access.tls)
+        subscriptions: { enabled: subsOn, auto_generate: autoGen, rawline_enabled: rawlineSubOn,   // base_url + serve now live in Access & TLS (access.sub/access.tls)
           languages: { enabled: subLangs, default: subLangDef } },
         throughput_perspective: tput,
         throughput_units: tunit,
@@ -2948,7 +3092,7 @@ const sectionLabel = k => ({
     sec === "geo" ? geoDirty() || nbDirty() || pokDirty() :
     sec === "defaults" ? (dns !== (idf.dns || []).join(", ") || mtu !== String(idf.mtu || 1280) || ka !== String(idf.keepalive || 25) || JSON.stringify(ifaceColorOverrides()) !== JSON.stringify(ifaceOvFrom(ps.iface_colors)) || JSON.stringify(statusCondsOut()) !== JSON.stringify({ blocked: (ps.status_conditions || {}).blocked !== false, faulty: (ps.status_conditions || {}).faulty !== false }) || JSON.stringify(awgTrim(awgDef)) !== JSON.stringify(awgTrim(idf.awg_params || {})) || JSON.stringify(awg3Trim(awg3Def)) !== JSON.stringify(awg3Trim(idf.awg3_params)) || reachDef !== (idf.reach || "user") || awgGenDef !== (idf.awg_gen === "3.1" ? "3.1" : "2.0") || (ivkEscrow !== null && ivkEscrow !== ivkEscrowInit)) :
     sec === "configs" ? (sc !== _scMode || connDirty()) :
-    sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || warnDays !== String(ps.expiry_warn_days == null ? 3 : ps.expiry_warn_days) || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
+    sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || rawlineSubOn !== !!subCfg.rawline_enabled || warnDays !== String(ps.expiry_warn_days == null ? 3 : ps.expiry_warn_days) || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
     sec === "display" ? (dispDirty() || tzDirty() || dataDirty()) :
     sec === "logs" ? (logDirty() || logMbPDirty()) :
     sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || nodeGz !== (ps.node_gzip === true) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",")) :
@@ -3438,7 +3582,7 @@ const sectionLabel = k => ({
           </div>
           <div class="georefresh"><span class="faint" style="font-size:11px">${T("Re-fetch every routed list from its provider now (updates the panel; nodes pull the changes on their schedule)")}</span><button class="btn btn-mini" disabled=${geoUpdating} onClick=${updateAllLists}><span class=${geoUpdating ? "tf-arrow" : ""}><${Ic} i="refresh"/></span> ${geoUpdating ? T("Updating…") : T("Update all lists now")}</button></div>
         </div>` : null}
-        ${section === "integrations" ? html`<${IntegrationsSettings}/>` : null}
+        ${section === "integrations" ? html`<${IntegrationsSettings}/><${TelegramSettings}/>` : null}
         ${section === "logs" ? html`<div class="card">
           <div class="seclabel" style="margin-top:0">${T("Logging")}</div>
           <p class="hint" style="margin:0 0 12px">${T("How much the panel and every node write to their logs. One level for the whole fleet.")}</p>
@@ -3572,6 +3716,9 @@ const sectionLabel = k => ({
           <div class="field"><label class="ivk-esc-row toggle-row"><${Switch} on=${autoGen} disabled=${!subsOn} onChange=${setAutoGen}/>
             <span>${T("Auto-generate subscription links for new users")}</span></label>
             <div class="hint">${T("When you create a user, mint their subscription link automatically, in the background (user creation stays instant). Needs the encryption key unlocked at that moment; otherwise the link is created the next time you open that user with the key unlocked.")}</div></div>
+          <div class="field"><label class="ivk-esc-row toggle-row"><${Switch} on=${rawlineSubOn} disabled=${!subsOn} onChange=${setRawlineSubOn}/>
+            <span>${T("Enable Rawline subscription links")}</span></label>
+            <div class="hint">${T("Shows a Rawline subscription button & QR on the user's subscription page so Rawline / RawlineMobile can import and auto-update all active servers via HTTPS. The unlock key rides in that subscription URL (decrypted in memory on request, never stored on disk).")}</div></div>
           <div class="seclabel">${T("Access expiry")}</div>
           <p class="hint" style="margin:0 0 12px">${Trich("A subscription or device with an expiry date shows an orange *about to expire* warning this many days ahead.")}</p>
           <div class="field" style="max-width:340px"><label>${T("Warn before expiry (days)")}</label><input type="text" inputmode="numeric" value=${warnDays} onDblClick=${e => e.target.select()} onInput=${e => { let v = e.target.value.replace(/[^0-9]/g, ""); if (+v > 365) v = "365"; setWarnDays(v); }} placeholder=${T("Default: 3 (0 = warn only once expired)")}/></div>
@@ -4525,6 +4672,7 @@ const exitBadgeOf = (ex, live) => exitProv(ex) === "profile"
       ? ["exawg exawg3", T("val|Custom"), T("AmneziaWG 3.1")]   // i18n-keys: the first of each pair is a CSS class
       : [(live || {}).awg ? "exawg" : "exwg", T("val|Custom")])
   : exitProv(ex) === "socks5" ? ["exsocks", T("val|SOCKS5")]   // i18n-keys: the first is a CSS class — a userspace path, the relay's violet
+  : exitProv(ex) === "zapret2" ? ["exsocks", "zapret2"]
   : !exitIsWarp(ex) ? ["exwg", exitProv(ex)]
   // a MASQUE exit says so under its badge, and which HTTP on hover (WARP-MASQUE-PLAN §4.8): the fourth element, a second line in
   // the grids (exitTypeCell) — one "WARP · MASQUE" pill ran past the Type column into the exit IP (P4-1)
@@ -4952,7 +5100,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
   const [msg, setMsg] = useState("");
   const dirtyRef = useRef(false);
   const isProf = exitProv(v) === "profile", isWarp = exitIsWarp(v), isSocks = exitProv(v) === "socks5";
-  const isMasque = exitProv(v) === "warp-masque";
+  const isMasque = exitProv(v) === "warp-masque", isZ2 = exitProv(v) === "zapret2";
   const [sTxt, setSTxt] = useState(() => socksText(ex));
   const [sTxt0] = useState(() => socksText(ex));
   const [sPass, setSPass] = useState("");
@@ -4980,6 +5128,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
   // to compare against and the operator has to be able to press Save.
   const dirty = isNew || txt !== txt0 || Object.values(dinBlank).some(Boolean)   // a "-" cleared changes no line yet (F12)
     || (isSocks && (sTxt !== sTxt0 || !!sPass))
+    || (isZ2 && JSON.stringify(v.zapret2 || {}) !== JSON.stringify(ex.zapret2 || {}))
     || ["label", "dial_src", "licence", "provider", "transport"].some(k => String(v[k] ?? "") !== String(ex[k] ?? ""))
     || JSON.stringify(v.backup || []) !== JSON.stringify(ex.backup || []);
   // A SWITCH between the WARP kinds (§4.10) keeps the account and restarts the tunnel: said, and asked, before it is saved (Q11)
@@ -5009,7 +5158,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
     const body = { ...v, ...(isProf && out !== profileText(ex) ? { profile_text: out } : { profile_text: "" }),
                    // the server takes a kind switch only when it is asked for here, past the confirm (review F6)
                    ...(switching ? { kind_switch: true } : {}),
-                   ...(isDialin || isSocks ? { dial_src: "" } : {}),
+                   ...(isDialin || isSocks || isZ2 ? { dial_src: "" } : {}),
                    // the proxy: the paste only when it changed, the password only when one was typed (else "keep")
                    ...(isSocks ? { socks_text: sTxt !== sTxt0 ? sTxt.trim() : "",
                                    socks_pass: sPass || (((ex || {}).socks || {}).has_pass ? Store.exitPassKeep : "") } : {}) };
@@ -5055,7 +5204,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
         <div class="field dinmtu"><label>${T("MTU")}</label>
           <input inputmode="numeric" value=${confIfLine(txt, "MTU") ?? ""} placeholder="1280"
             onInput=${e => dinLine("MTU", e.target.value)}/></div>` : null}
-      ${isDialin || isSocks || isMasque || fill ? null : html`<div class="field"><label>${T("Connect from")}</label>
+      ${isDialin || isSocks || isMasque || isZ2 || fill ? null : html`<div class="field"><label>${T("Connect from")}</label>
         <${NodeIpPick} ips=${node.ips || []} value=${v.dial_src || ""} onChange=${ip => set({ dial_src: ip })} auto=${T("val|Auto")}/></div>`}
     </div>
     ${isDialin && !isNew ? html`<${DialinParams} edit proto=${dinProto} onAwg=${dinAwgSet} mtu=${confIfLine(txt, "MTU") || ""}
@@ -5074,6 +5223,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
             : null}</div>`
       : isSocks ? html`<${SocksExitFields} node=${node} ex=${ex} isNew=${isNew} sTxt=${sTxt} setSTxt=${setSTxt}
           sPass=${sPass} setSPass=${setSPass} dirtyRef=${dirtyRef}/>`
+      : isZ2 ? html`<${Zapret2ExitFields} node=${node} ex=${ex} v=${v} set=${set}/>`
       : !isWarp ? html`<p class="hint">${T("This panel does not know this kind of exit. It is kept as it is; you can switch it off or remove it.")}</p>`
       : html`<${WarpTransport} node=${node} v=${v} ex=${ex} set=${set} live=${(stored.live || {})}/>
         <div class="field"><label>${T("WARP+ licence key")}</label>
@@ -5099,6 +5249,77 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
    traffic moves back by itself once it works again; with none working, its kill-switch decides as before. Chained pickers — the
    order is the position, and the next appears once one is chosen. The list is this exit's own: a backup's own backups are not
    followed, so two exits may back each other up. Only exits this panel creates take part (the server refuses the rest). */
+const Z2_PRESETS = [
+  { value: "balanced", label: "Balanced (TLS + QUIC)" },
+  { value: "youtube_quic", label: "YouTube & QUIC (TLS disorder + QUIC fake)" },
+  { value: "aggressive", label: "Aggressive (Fake + Split + Badsum)" },
+];
+
+function Zapret2ExitFields({ node, ex, v, set }) {
+  const z2 = v.zapret2 || { mode: "preset", preset: "balanced", args: "" };
+  const setZ2 = patch => set({ zapret2: { ...z2, ...patch } });
+  const [doms, setDoms] = useState("youtube.com, discord.com");
+  const [probing, setProbing] = useState(false);
+  const [probeErr, setProbeErr] = useState("");
+  const [probeRes, setProbeRes] = useState(null);
+  const runProbe = async () => {
+    setProbing(true); setProbeErr(""); setProbeRes(null);
+    const list = doms.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).slice(0, 5);
+    const r = await api("POST", "/api/exit/zapret2-probe", { node: node.id, exit_id: ex.id, domains: list });
+    if (!r || !r.ok || !r.data) { setProbing(false); return setProbeErr((r && r.error) || T("Probe failed")); }
+    const rid = r.data.id;
+    for (let i = 0; i < 45; i++) {
+      await new Promise(ok => setTimeout(ok, 2000));
+      const p = await api("POST", "/api/exit/zapret2-probe", { node: node.id, id: rid });
+      if (p && p.ok && p.data && p.data.done) { setProbing(false); return setProbeRes(p.data.result); }
+    }
+    setProbing(false); setProbeErr(T("Timed out waiting for node"));
+  };
+  const applyCand = c => {
+    const p = Z2_PRESETS.find(x => x.value === c.id);
+    if (p) setZ2({ mode: "preset", preset: p.value, args: "" });
+    else setZ2({ mode: "custom", preset: "", args: c.args });
+  };
+  return html`<div>
+    <div class="field"><label>${T("Strategy mode")}</label>
+      <div class="seg">
+        ${seg(z2.mode !== "custom", T("Preset"), () => setZ2({ mode: "preset", preset: z2.preset || "balanced" }))}
+        ${seg(z2.mode === "custom", T("Custom args"), () => setZ2({ mode: "custom" }))}
+      </div>
+    </div>
+    ${z2.mode !== "custom"
+      ? html`<div class="field"><label>${T("Preset")}</label>
+          <${Dropdown} value=${z2.preset || "balanced"} options=${Z2_PRESETS} onChange=${val => setZ2({ mode: "preset", preset: val, args: "" })}/>
+        </div>`
+      : html`<div class="field"><label>${T("nfqws2 arguments")}</label>
+          <textarea class="exprof" rows="3" spellcheck="false" value=${z2.args || ""}
+            placeholder="--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"
+            onInput=${e => setZ2({ mode: "custom", args: e.target.value })}/>
+          <div class="hint">${T("Passed directly to nfqws2. --qnum, --fwmark and --lua-init are managed by the node.")}</div>
+        </div>`}
+    <div class="field">
+      <label>${T("Auto-tune strategy")}</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input value=${doms} onInput=${e => setDoms(e.target.value)} placeholder="youtube.com, discord.com" style="flex:1"/>
+        <button type="button" class="btn" disabled=${probing} onClick=${runProbe}>
+          ${probing ? T("Testing…") : T("Auto-tune")}
+        </button>
+      </div>
+      <div class="hint">${T("Tests candidate strategies on this node in an isolated NFQUEUE without interrupting live clients.")}</div>
+      ${probeErr ? html`<div class="err" style="margin-top:6px">${probeErr}</div>` : null}
+      ${probeRes && probeRes.candidates ? html`<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+        ${probeRes.candidates.map(c => html`<div key=${c.id} style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--bd);border-radius:6px">
+          <div>
+            <b>${c.label}</b> <span class="hint">(${c.passed}/${c.total}${c.rtt_ms != null ? ", " + c.rtt_ms + " ms" : ""})</span>
+            ${c.detail ? html`<div class="hint">${c.detail}</div>` : null}
+          </div>
+          <button type="button" class="btn btn-sm" onClick=${() => applyCand(c)}>${T("Apply")}</button>
+        </div>`)}
+      </div>` : null}
+    </div>
+  </div>`;
+}
+
 function ExitBackupPick({ node, opts, value, onChange }) {
   const name = x => (x.label || exitDefaultTitle(x)) + (x.enabled === false ? " " + T("(off)") : "");
   const sr = ((Store.stats || {})[node.id] || {}).smartroute;
@@ -5289,7 +5510,7 @@ export function NodeExitsForm({ node, vals, set, onBlock, goSection, escrowOn, s
     // unhealthy. So the sheet opens on an UNSAVED record and the save is what appends it. A WARP account
     // too, now: WireGuard or MASQUE is chosen there first (WARP-MASQUE-PLAN Q1) — every kind offered opens a sheet.
     if (p2.dialin) return openDialin(rec);
-    if (p2.provider === "profile" || p2.provider === "socks5") return openEdit(rec, true);
+    if (p2.provider === "profile" || p2.provider === "socks5" || p2.provider === "zapret2") return openEdit(rec, true);
     if (p2.provider === "warp") return openEdit(rec, true);    // WireGuard or MASQUE is chosen at create (WARP-MASQUE-PLAN Q1)
     write([...exits, rec]);
   };
@@ -5299,6 +5520,7 @@ export function NodeExitsForm({ node, vals, set, onBlock, goSection, escrowOn, s
     [T("Paste a custom config"), { producer: "imported", provider: "profile", profile_text: "" }, T("A WireGuard or AmneziaWG profile from anywhere else")],
     [T("Add a dial-in exit"), { producer: "imported", provider: "profile", profile_text: "", dialin: true }, T("An upstream that connects to this node, such as a router behind NAT")],
     [T("Add a SOCKS5 proxy"), { producer: "imported", provider: "socks5", socks_text: "", socks_pass: "" }, T("A SOCKS5 proxy's address and login")],
+    [T("Add a zapret2 exit"), { producer: "imported", provider: "zapret2", zapret2: { mode: "preset", preset: "balanced", args: "" } }, T("Local DPI bypass via nfqws2 (no foreign server)")],
   ];
   const del = ex => openConfirm({
     title: T("Remove this exit?"), confirmLabel: T("Remove"), danger: true,

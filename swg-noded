@@ -3008,6 +3008,8 @@ def _dev_link_state(dev):
     than raising — an unusable name IS absent as far as the datapath is concerned, and with the kill-switch
     on that fails CLOSED, which is the direction a detection failure has to fall."""
     d = str(dev or "")
+    if d.startswith("z2-"):
+        return "up" if _z2_alive(d) else "absent"
     if not d or len(d) > 15 or "/" in d or d in (".", ".."):
         return "absent"
     if not os.path.isdir("/sys/class/net/" + d):
@@ -6044,7 +6046,7 @@ def _ensure_fwd_iptables(fwd, exit_, default_wan, res, default_egress_ip="", dev
     # ⚠️ AND THE GENERAL FIX THE PLAN SUGGESTED (§9.6 — "teach _has_foreign_egress a prefix set") IS WRONG.
     # `swg-fwd-snat:` must KEEP reading as foreign: that is how a forward-mode interface's baseline defers to
     # the cascade's SNAT instead of stacking a duplicate. Measured too. Narrow fix, on purpose.
-    _dx = list(devexit or [])
+    _dx = [e for e in (devexit or []) if not str((e or {}).get("dev") or "").startswith("z2-")]
     link_devs = sorted(set(link_devs) | {e["dev"] for e in _dx}    # §5.10: the clamp must reach the exit dev too
                        | {d for d in xmembers if _WANIF_RE.match(d)})   # …and an exit's backups, up front (item 18)
     # 1) exit SNAT per forwarded subnet (diff via the shared helper) + drop stale tags
@@ -12257,6 +12259,11 @@ def _exit_down(dev, rec):
     if (rec or {}).get("provider") == "warp-masque":
         _mqx_down(str(rec.get("id") or dev[len("wgx-"):]), dev)
         return True
+    if (rec or {}).get("provider") == "zapret2":
+        _s5x_down(str(rec.get("id") or dev[len("z2-"):]), dev,
+                  unit=_z2_unit(str(rec.get("id") or dev[len("z2-"):])),
+                  cfg=dev + ".conf")
+        return True
     kind = _link_kind(dev)
     tool = "awg-quick" if kind == "awg" else "wg-quick" if kind == "wg" else _exit_tool(rec)
     conf = os.path.join(EXIT_DIR, dev + ".conf")
@@ -12313,7 +12320,7 @@ def _dialin_cut(entries, exit_, troutes, net_tables):
 # at the adopted cadence). The kinds this node knows, BY NAME (T6) — reported as `exit_kinds`, so a panel never sends a
 # kind a node would misread (s9a F17). Twins: the panel's EXIT_PROVIDERS, js/routing.js EXIT_KINDS
 # (tests/cross_language_twins_selftest.py).
-EXIT_KINDS = ("warp", "profile", "socks5", "warp-masque")
+EXIT_KINDS = ("warp", "profile", "socks5", "warp-masque", "zapret2")
 WARP_KINDS = ("warp", "warp-masque")   # one Cloudflare account each; a switch between them keeps it (WARP-MASQUE-PLAN §4.10)
 
 
@@ -12337,6 +12344,36 @@ USQ_OWNER = "SanityProtocol/swg-panel"
 USQ_SHA256 = {"amd64": "51ea456fbf9f211f7be96d0a609eb985c16baebd4035461f4ab0177a6aeea032",
               "arm64": "709aaeefcd2320f65b03440aaaf389514dd9140749bda1234cf117c117183797"}
 USQ_ASSET = {"amd64": "usque-linux-amd64", "arm64": "usque-linux-arm64"}
+# zapret2 (nfqws2) — a TWIN of swg-panel-server's ZAPRET2_* constants.
+ZAPRET2_TAG = "zapret2-20261218"
+ZAPRET2_OWNER = "SanityProtocol/swg-panel"
+ZAPRET2_SHA256 = {"amd64": "", "arm64": ""}
+ZAPRET2_ASSET = {"amd64": "zapret2-linux-amd64", "arm64": "zapret2-linux-arm64"}
+ZAPRET2_QNUM_BASE = 20                 # away from SNI_NFQUEUE = 0
+ZAPRET2_DESYNC_MARK = 0x20000000       # away from P2P_BIT = 0x40000000 and RBL_F = 0x00ff0000
+ZAPRET2_PROBE_MARK = 0x10000000        # isolated auto-tune test socket mark
+ZAPRET2_PROBE_QNUM = 19
+ZAPRET2_NFT_TABLE = "swg_zapret"
+ZAPRET2_PROBE_TABLE = "swg_zapret_probe"
+ZAPRET2_PRESETS = {
+    "balanced": "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=4",
+    "youtube_quic": "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=6",
+    "aggressive": "--filter-tcp=80,443 --filter-l7=http,tls --payload=http_req,tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=8",
+}
+ZAPRET2_CANDIDATES = [
+    ("balanced", "Balanced (TLS multisplit + QUIC fake)", ZAPRET2_PRESETS["balanced"]),
+    ("youtube_quic", "TLS multidisorder + QUIC fake", ZAPRET2_PRESETS["youtube_quic"]),
+    ("tls_fake_md5", "TLS fake (tcp_md5) + multisplit", "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1,midsld"),
+    ("tls_fake_badsum", "TLS fake (badsum) + multidisorder", "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:badsum --lua-desync=multidisorder:pos=1,midsld"),
+    ("tls_fakedsplit", "TLS fakedsplit (repeats=2)", "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fakedsplit:pos=1,midsld:repeats=2"),
+    ("aggressive", "Aggressive (HTTP+TLS+QUIC)", ZAPRET2_PRESETS["aggressive"]),
+]
+_Z2 = {"thread": None, "err": "", "next": 0.0, "fails": 0, "ok": None}
+_Z2_NFT = {"sig": None}
+_Z2_QNUMS = {}                         # exit_id -> int qnum
+_Z2_PROBE = {"id": "", "result": None, "at": 0.0}
+_Z2_PROBE_LOCK = threading.Lock()
+Z2_PROBE_KEEP_S = 600
 # ONE address plan for every SOCKS exit (§6.3): packets are steered into a TUN by source or mark, never by destination, so
 # the same addresses on two TUNs never meet. 198.18.0.0/15 is RFC 2544's benchmark range, never routed on the internet.
 S5X_ADDR, S5X_DNS, S5X_NET, S5X_MASK = "198.18.0.1", "198.18.0.2", "198.19.0.0", "255.255.0.0"
@@ -12463,6 +12500,215 @@ def usq_binary():
     return _pinned_bin(_USQ, p, USQ_SHA256[arch],
                        lambda: _pin_fetch(USQ_OWNER, USQ_TAG, USQ_SHA256[arch], USQ_ASSET[arch], arch, p),
                        "usque " + USQ_TAG, "MASQUE exits", MQX_BUSY)
+
+
+def zapret2_binary():
+    """(path, '') — system/bundled nfqws2 first (Docker, NixOS, custom), else pinned release fetch."""
+    for cand in (os.environ.get("SWG_NFQWS2_BIN") or "", shutil.which("nfqws2") or "", "/usr/bin/nfqws2", "/opt/zapret2/nfq2/nfqws2"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand, ""
+    arch = _turn_arch()
+    want = ZAPRET2_SHA256.get(arch) or ""
+    if not want:
+        return "", "nfqws2 is not installed on this node (install nfqws2 or use the swg-node container)"
+    p = os.path.join(STATE_DIR, "zapret2", ZAPRET2_TAG, "nfqws2")
+    return _pinned_bin(_Z2, p, want,
+                       lambda: _pin_fetch(ZAPRET2_OWNER, ZAPRET2_TAG, want, ZAPRET2_ASSET[arch], arch, p),
+                       "zapret2 " + ZAPRET2_TAG, "zapret2 exits", "fetching nfqws2…")
+
+
+def _z2_lua_args():
+    """Default --lua-init=@... flags when zapret2 Lua libraries exist on disk."""
+    out = []
+    for base in (os.environ.get("SWG_ZAPRET2_LUA") or "", "/opt/zapret2/lua", "/usr/share/zapret2/lua"):
+        if base and os.path.isdir(base):
+            for fn in ("zapret-lib.lua", "zapret-antidpi.lua"):
+                fp = os.path.join(base, fn)
+                if os.path.isfile(fp):
+                    out.append("--lua-init=@" + fp)
+            if out:
+                return out
+    return out
+
+
+def _z2_resolve_args(cfg):
+    """Build argv tokens for nfqws2 from a zapret2 exit config dict."""
+    import shlex
+    c = cfg if isinstance(cfg, dict) else {}
+    mode = str(c.get("mode") or "preset").strip()
+    raw = ZAPRET2_PRESETS.get(str(c.get("preset") or "balanced"), ZAPRET2_PRESETS["balanced"]) if mode == "preset" else str(c.get("args") or "")
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        return None, "invalid zapret2 arguments"
+    if not toks:
+        return None, "empty zapret2 arguments"
+    lua = [] if any(t.startswith("--lua-init") for t in toks) else _z2_lua_args()
+    return lua + toks, ""
+
+
+def _z2_qnum(xid):
+    if xid not in _Z2_QNUMS:
+        used = set(_Z2_QNUMS.values())
+        q = ZAPRET2_QNUM_BASE
+        while q in used:
+            q += 1
+        _Z2_QNUMS[xid] = q
+    return _Z2_QNUMS[xid]
+
+
+def _z2_unit(xid):
+    return "swg-z2-%s.service" % re.sub(r"[^A-Za-z0-9_.-]", "_", str(xid or ""))
+
+
+def _z2_alive(dev):
+    xid = dev[3:] if dev.startswith("z2-") else dev
+    if NODE_KIND == "docker":
+        pid, _ = _s5x_child(dev, dev + ".conf")
+        return bool(pid)
+    u = _s5x_show(xid, _z2_unit(xid))
+    return u.get("LoadState") == "loaded" and u.get("ActiveState") in ("active", "activating", "reloading")
+
+
+def _z2_rules(z2_dx, wan_iface, res):
+    """Manage `table inet swg_zapret` so only zapret2-steered traffic enters NFQUEUE (fail-open bypass)."""
+    rules_in, rules_out = [], []
+    wan = str(wan_iface or "").strip()
+    if wan and not _WANIF_RE.match(wan):
+        wan = ""
+    for e in (z2_dx or []):
+        dev = str(e.get("dev") or "")
+        xid = dev[3:] if dev.startswith("z2-") else dev
+        if _devexit_state(dev) != "up":
+            continue
+        qnum = _z2_qnum(xid)
+        tbl = int(e.get("table") or 0)
+        sub = str(e.get("subnet") or "")
+        scope = str(e.get("scope") or "iface")
+        if wan and tbl:
+            if scope == "rule":
+                rules_out.append('oifname "%s" meta mark & %#x == 0 ct mark & 0x0000ffff == %#x queue num %d bypass'
+                                 % (wan, ZAPRET2_DESYNC_MARK, tbl, qnum))
+                rules_in.append('iifname "%s" ct direction reply ct mark & 0x0000ffff == %#x queue num %d bypass'
+                                % (wan, tbl, qnum))
+            elif sub:
+                rules_out.append('oifname "%s" ip saddr %s meta mark & %#x == 0 ct mark & 0x0000ffff == 0 queue num %d bypass'
+                                 % (wan, sub, ZAPRET2_DESYNC_MARK, qnum))
+                rules_in.append('iifname "%s" ip daddr %s ct direction reply ct mark & 0x0000ffff == 0 queue num %d bypass'
+                                % (wan, sub, qnum))
+    sig = (wan, tuple(sorted(set(rules_out))), tuple(sorted(set(rules_in))))
+    if sig == _Z2_NFT["sig"]:
+        if not rules_out or run(["nft", "list", "table", "inet", ZAPRET2_NFT_TABLE]).returncode == 0:
+            return
+    if not rules_out:
+        r = run(["nft", "delete", "table", "inet", ZAPRET2_NFT_TABLE])
+        ok = r.returncode == 0 or _nft_absent(r) or r.returncode == 127
+        if ok:
+            _Z2_NFT["sig"] = sig
+            if r.returncode == 0:
+                res["changed"] += 1
+        return
+    L = ["table inet %s {}" % ZAPRET2_NFT_TABLE, "delete table inet %s" % ZAPRET2_NFT_TABLE,
+         "table inet %s {" % ZAPRET2_NFT_TABLE,
+         "  chain postrouting { type filter hook postrouting priority mangle; policy accept;"]
+    L += ["    " + r for r in sorted(set(rules_out))]
+    L += ["  }", "  chain prerouting { type filter hook prerouting priority mangle - 1; policy accept;"]
+    L += ["    " + r for r in sorted(set(rules_in))]
+    L += ["  }", "}"]
+    r = run(["nft", "-f", "-"], input_text="\n".join(L) + "\n")
+    if r.returncode == 0:
+        _Z2_NFT["sig"] = sig
+        res["changed"] += 1
+    else:
+        res["errors"].append("zapret2 nft rules: " + ((r.stderr or "").strip() or "nft failed")[:160])
+
+
+def _z2_probe_one(binp, doms, args_str):
+    import shlex, socket, ssl
+    toks = shlex.split(args_str)
+    lua = _z2_lua_args()
+    cmd = [binp, "--qnum=%d" % ZAPRET2_PROBE_QNUM, "--fwmark=%#x" % ZAPRET2_DESYNC_MARK] + lua + toks
+    pr = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    time.sleep(0.25)
+    passed = 0
+    t0 = time.monotonic()
+    details = []
+    try:
+        if pr.poll() is not None:
+            return False, 0, len(doms), None, "nfqws2 exited (%s)" % pr.returncode
+        for dom in doms:
+            try:
+                ctx = ssl.create_default_context()
+                raw_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                raw_s.settimeout(4.0)
+                if hasattr(socket, "SO_MARK"):
+                    raw_s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, ZAPRET2_PROBE_MARK)
+                raw_s.connect((dom, 443))
+                with ctx.wrap_socket(raw_s, server_hostname=dom) as ss:
+                    ss.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % dom).encode())
+                    buf = ss.recv(64)
+                    if buf:
+                        passed += 1
+                    else:
+                        details.append(dom + ": empty")
+            except Exception as e:
+                details.append(dom + ": " + str(e)[:40])
+    finally:
+        with contextlib.suppress(Exception):
+            pr.terminate()
+            pr.wait(timeout=2)
+    rtt = int((time.monotonic() - t0) * 1000 / max(1, len(doms)))
+    return passed == len(doms), passed, len(doms), rtt, "; ".join(details)
+
+
+def zapret2_probe_take(req):
+    if not isinstance(req, dict) or not req.get("id"):
+        return
+    rid = str(req["id"])
+    doms = [str(d).strip() for d in (req.get("domains") or ["youtube.com", "discord.com"]) if str(d).strip()][:5]
+    with _Z2_PROBE_LOCK:
+        if rid == _Z2_PROBE["id"]:
+            return
+        _Z2_PROBE.update(id=rid, result=None, at=time.time())
+    def run_probe():
+        binp, err = zapret2_binary()
+        if not binp:
+            res = {"ok": False, "error": err or "nfqws2 missing", "candidates": []}
+        else:
+            nft_script = (
+                "table inet %s {}\ndelete table inet %s\ntable inet %s {\n"
+                "  chain postrouting { type filter hook postrouting priority mangle; policy accept;\n"
+                "    meta mark & %#x == %#x meta mark & %#x == 0 queue num %d bypass\n"
+                "  }\n"
+                "  chain prerouting { type filter hook prerouting priority mangle - 1; policy accept;\n"
+                "    ct direction reply ct mark & %#x == %#x queue num %d bypass\n"
+                "  }\n}\n"
+            ) % (ZAPRET2_PROBE_TABLE, ZAPRET2_PROBE_TABLE, ZAPRET2_PROBE_TABLE,
+                 ZAPRET2_PROBE_MARK, ZAPRET2_PROBE_MARK, ZAPRET2_DESYNC_MARK, ZAPRET2_PROBE_QNUM,
+                 ZAPRET2_PROBE_MARK, ZAPRET2_PROBE_MARK, ZAPRET2_PROBE_QNUM)
+            r = run(["nft", "-f", "-"], input_text=nft_script)
+            if r.returncode != 0:
+                res = {"ok": False, "error": "failed to install probe nft rule", "candidates": []}
+            else:
+                cands = []
+                try:
+                    for cid, lbl, args in ZAPRET2_CANDIDATES:
+                        ok, passed, total, rtt, det = _z2_probe_one(binp, doms, args)
+                        cands.append({"id": cid, "label": lbl, "args": args, "ok": ok,
+                                      "passed": passed, "total": total, "rtt_ms": rtt, "detail": det})
+                finally:
+                    run(["nft", "delete", "table", "inet", ZAPRET2_PROBE_TABLE])
+                cands.sort(key=lambda x: (not x["ok"], -x["passed"], x["rtt_ms"] or 99999))
+                res = {"ok": any(c["ok"] for c in cands), "error": "", "candidates": cands}
+        with _Z2_PROBE_LOCK:
+            if _Z2_PROBE["id"] == rid:
+                _Z2_PROBE.update(result=dict(res, id=rid, at=int(time.time())))
+    threading.Thread(target=run_probe, daemon=True).start()
+
+
+def zapret2_probe_status():
+    with _Z2_PROBE_LOCK:
+        return dict(_Z2_PROBE["result"]) if _Z2_PROBE["result"] is not None else None
 
 
 def _yq(s):
@@ -14182,6 +14428,55 @@ def reconcile_exits(desired, res, devexit=None, managed=()):
                         _EXIT_PROBED_AT.pop(dev, None)
                         out.append(_exit_row(xid, dev, prov, rec, err, "", False, {}, None, None))
                     continue
+            if prov == "zapret2" or rec.get("provider") == "zapret2":
+                if (rec.get("provider") or "zapret2") != prov:
+                    _exit_down(str(rec.get("device") or dev), dict(rec, id=xid))
+                    rec = {}
+                    res["changed"] += 1
+                if prov != "zapret2":
+                    with contextlib.suppress(OSError):
+                        os.unlink(sp)
+                else:
+                    _z2_cfg = d.get("zapret2") if isinstance(d.get("zapret2"), dict) else {}
+                    _sig = "%s z2-%s" % (str(d.get("cfg_sig") or "-"), ZAPRET2_TAG)
+                    rec = {"provider": "zapret2", "device": dev, "started": rec.get("started", ""), "setup": ""}
+                    err, _state = "", _devexit_state(dev)
+                    binp, err = zapret2_binary()
+                    if not binp and _state == "up":
+                        err = ""
+                    elif not binp and err == "fetching nfqws2…":
+                        rec["setup"], err = err, ""
+                    if binp:
+                        _toks, _aerr = _z2_resolve_args(_z2_cfg)
+                        if _aerr:
+                            err = _aerr
+                        else:
+                            qnum = _z2_qnum(xid)
+                            _cmd = [binp, "--qnum=%d" % qnum, "--fwmark=%#x" % ZAPRET2_DESYNC_MARK] + _toks
+                            _marker = os.path.join(EXIT_DIR, dev + ".conf")
+                            try:
+                                _replace_if_changed(_marker, " ".join(_cmd) + "\n", 0o600)
+                            except OSError as e:
+                                err = ("could not write zapret2 config: " + str(e))[:160]
+                            if not err:
+                                err = (_s5x_ensure_child(xid, dev, _sig, binp, dev + ".conf", cmd=_cmd, what="zapret2")
+                                       if NODE_KIND == "docker"
+                                       else _s5x_ensure_unit(xid, _sig, binp, dev + ".conf", _state, rec["started"],
+                                                             unit=_z2_unit(xid), what="zapret2", argv=_cmd))
+                            if not err:
+                                if rec["started"] != _sig:
+                                    res["changed"] += 1
+                                rec["started"] = _sig
+                                _state = _devexit_state(dev)
+                    with contextlib.suppress(Exception):
+                        _replace_if_changed(sp, json.dumps({k: v for k, v in rec.items() if k != "setup"}), 0o600)
+                    if err:
+                        res["errors"].append("exit %s: %s" % (xid, err))
+                    _up = _z2_alive(dev)
+                    out.append({"id": xid, "device": dev, "provider": prov, "up": _up,
+                                "setup": rec.get("setup", ""), "qnum": _z2_qnum(xid),
+                                "error": err or ("" if _up else "nfqws2 is not running")})
+                    continue
             # 1) key material. `warp` registers once and keeps the account; `profile` is handed to us whole.
             if rec.get("provider") == "warp-masque" and prov not in WARP_KINDS:
                 _exit_down(dev, dict(rec, id=xid))      # usque's TUN holds the name a pasted profile's device needs
@@ -14680,6 +14975,8 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     # EXIT BACKUPS (item 18, see _EXIT_VIA): decided HERE, after the report (which keeps the exit's own device and state)
     # and before anything is lowered from `_dxs` — so every reader below sees the device the table leaves by this pass. A
     # backup is an exit this node creates (the panel sends no other): point-to-point, so no gateway and no `egress_ip`.
+    _z2_dx = [e for e in _dxs if str(e.get("dev") or "").startswith("z2-")]
+    _dxs = [e for e in _dxs if not str(e.get("dev") or "").startswith("z2-")]
     _xb = _xbackup_take(plan.get("xbackup"))
     _via, _xvia = {}, {}
     for T, (oid, ms) in sorted(_xb.items()):
@@ -14742,7 +15039,7 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     # window it exists to close.
     _dxguard = [e for e in _dxs if e.get("killswitch")]
     smart_e = (smart or {}).get("entries") or []
-    smart_exit = [e for e in smart_e if e.get("action", "exit") == "exit"]   # only exit rules carry a mesh table/dev; direct/block are local verdicts
+    smart_exit = [e for e in smart_e if e.get("action", "exit") == "exit" and not str(e.get("via_iface") or "").startswith("z2-")]   # only exit rules carry a mesh table/dev; direct/block (and zapret2 WAN mark) are local verdicts
     # A smart entry's `via_iface` is a MESH LINK for a cascade (point-to-point → no gateway, unchanged) or a
     # local DEVICE for a rule-scoped exit. Only the second can be a card, and it gets the same treatment a
     # whole-interface exit does: the resolved gateway, or dropped entirely when a card has none — installing
@@ -15025,6 +15322,7 @@ def reconcile_cascade(node_cfg, plan, smart=None, default_egress_ip="", panel_co
     _ensure_fwd_iptables(fwd, exit_, _detect_wan(), res, default_egress_ip, devexit=devexit,
                          xmembers=sorted({md for _o, ms in _xb.values() for _m, md in ms}))
     _s5x_rules(_dxs if _via else devexit, nets, res)   # a SOCKS5 exit's DNS redirect, UDP refusal and rule-DNS unmark (§6.6)
+    _z2_rules(_z2_dx, _detect_wan(), res)
     # NFTABLES smart-routing marking (saddr+daddr@category → mark T) — drift-gated, packets stay in-kernel.
     smart_cats = sorted(set((smart or {}).get("categories") or []) | {e["category"] for e in smart_e + arr_e})
     _smart_subs = {e["subnet"] for e in smart_e}                # smart interfaces (by subnet) → IPv6 fail-closed drop
@@ -21394,6 +21692,9 @@ def build_snapshot(node_cfg, online_max, last_samples, now=None):
     _xt = exit_test_status()
     if _xt:                                           # a SOCKS5 proxy test's answer, waiting for the panel — absent otherwise
         snap["exit_test"] = _xt
+    _z2p = zapret2_probe_status()
+    if _z2p:
+        snap["zapret2_probe"] = _z2p
     snap["iface_candidates"] = iface_candidates(node_cfg)
     # …and the devices this box DIALS OUT on, which that call classified on its way past. Read straight
     # after it, never before: the list is rebuilt by that call, so reading it earlier reports the previous
@@ -30034,6 +30335,7 @@ def main():
                 # thread runs beside the pass and the answer rides the next snapshot (review F18)
                 with contextlib.suppress(Exception):
                     exit_test_take(reply.get("exit_test"))
+                    zapret2_probe_take(reply.get("zapret2_probe"))
                 xr = {"changed": 0, "errors": []}
                 # …and the adopted devices' verdicts: their list read so that a cascade of another shape costs the imported
                 # exits nothing (review F4)

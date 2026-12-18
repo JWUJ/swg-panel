@@ -25,7 +25,7 @@ on:
         description: which fork to build
         required: true
         type: choice
-        options: [amneziawg-go, usque, wdtt-amurcanov, wdtt-ildarmaga, wdtt-wdttplus, qwdtt, csqtt, csqtt-2.6]
+        options: [amneziawg-go, usque, zapret2, wdtt-amurcanov, wdtt-ildarmaga, wdtt-wdttplus, qwdtt, csqtt, csqtt-2.6]
       publish:
         description: "publish a release (leave OFF to build + verify only)"
         required: false
@@ -62,6 +62,7 @@ jobs:
           case "${{ inputs.fork }}" in
             amneziawg-go)   script=forks/amneziawg-go/build.sh;      asset=amneziawg-go-linux ; kind=go   ;;
             usque)          script=forks/usque/build.sh;             asset=usque-linux        ; kind=go   ;;
+            zapret2)        script=forks/zapret2/build.sh;           asset=zapret2-linux      ; kind=docker ;;
             wdtt-amurcanov) script=forks/wdtt/build.sh;              asset=server-linux       ; kind=go   ;;
             wdtt-ildarmaga) script=forks/wdtt/ildarmaga/build.sh;    asset=server-linux       ; kind=go   ;;
             wdtt-wdttplus)  script=forks/wdtt/wdttplus/build.sh;     asset=server-linux       ; kind=go   ;;

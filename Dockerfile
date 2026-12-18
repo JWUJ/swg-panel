@@ -53,6 +53,8 @@ COPY swg-panel-server app.css app.js index.html reconcile.js turn-artifacts.js V
 # stdlib, no extra deps) but runs as a SEPARATE, read-only container (see docker-compose.yml).
 # turn-artifacts.js is shared by the admin app + the subscription page (already copied above).
 COPY swg-sub sub.html sub.js sub.css ./
+COPY swg-tg ./
+COPY lib/tg_crypto.py ./lib/tg_crypto.py
 COPY swg-passwd /usr/local/bin/swg-passwd
 COPY swg-app-code /usr/local/bin/swg-app-code
 COPY vendor/ ./vendor/
@@ -90,7 +92,7 @@ if missing:
     sys.exit("INCOMPLETE SPA in the image — unresolved: " + "; ".join(missing[:8]))
 PYJS
 COPY docker/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh ./swg-panel-server ./swg-sub /usr/local/bin/swg-passwd /usr/local/bin/swg-app-code
+RUN chmod +x /entrypoint.sh ./swg-panel-server ./swg-sub ./swg-tg /usr/local/bin/swg-passwd /usr/local/bin/swg-app-code
 
 ENV SWG_PANEL_WEB=/opt/swg-panel \
     SWG_PANEL_FLEET=/etc/swg-panel/fleet.json \

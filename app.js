@@ -705,6 +705,18 @@ function paintChrome() {
   }
   await subBootRestore();   // restore the config-encryption convenience cache from sessionStorage (post-login reload)
   if (await maybeConfirmApply()) return;   // confirmed → reloading; stop this boot pass
+  try {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg && tg.initData) {
+      tg.ready();
+      tg.expand();
+      await fetch("api/auth/telegram", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ initData: tg.initData }),
+      });
+    }
+  } catch (_) {}
   try { await Store.init(); }
   catch (e) { if (!_loginShown) viewEl.innerHTML = `<div class="empty"><b>${esc(T("Can't reach the panel"))}</b>${esc(e.message)}</div>`; return; }
   if (!location.hash) location.hash = "#/";

@@ -145,6 +145,25 @@ services:
       - /etc/swg-panel/tls        # the panel's TLS PRIVATE KEY — never hand it to the internet-facing surface
       - /var/lib/swg-panel/configs   # stored client configs (if store_configs is ever on)
 
+  # Telegram bot + Mini App backend (swg-tg). Pure Python stdlib, communicates with swg-panel
+  # over the internal HTTP listener using the auto-generated subs/tg_secret.
+  swg-tg:
+    image: ghcr.io/sanityprotocol/swg-panel:${SWG_IMAGE_TAG:-latest}
+    # build: .
+    pull_policy: ${PULL_POLICY:-missing}
+    container_name: swg-tg
+    restart: unless-stopped
+    logging: *logging
+    profiles: ["host", "master", "host-node"]
+    depends_on: ["swg-panel"]
+    entrypoint: ["/opt/swg-panel/swg-tg"]
+    environment:
+      SWG_TG_PANEL_URL: "http://swg-panel:${PANEL_LOCAL_PORT:-8088}"
+      SWG_TG_SECRET_FILE: /var/lib/swg-panel/subs/tg_secret
+      SWG_TG_STATE: /var/lib/swg-panel/tg-state.json
+    volumes:
+      - ./data/lib:/var/lib/swg-panel
+
   swg-node:
     # Prebuilt image from GHCR. To build the userspace AmneziaWG datapath from source
     # instead, comment `image:` and uncomment the `build:` block.

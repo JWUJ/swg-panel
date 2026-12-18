@@ -36,6 +36,7 @@ The bind is set once at startup; the master `subscriptions.enabled` flag is re-r
 EVERY request, so toggling it in the panel takes effect immediately — off ⇒ 404.
 """
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -50,6 +51,7 @@ import sys
 import threading
 import traceback
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FLEET_PATH = os.environ.get("SWG_SUB_FLEET") or os.environ.get("SWG_PANEL_FLEET", "/etc/swg-panel/fleet.json")
@@ -1118,7 +1120,420 @@ def read_data(state, token):
             "turn_catalog": _own_pins(subs.get("turn_catalog") or {}, peers_out),   # AXIS-3: server→client/app/scheme/store metadata so the page can offer "Get the app" install links (public app links only, no secrets)
             "wg_catalog": subs.get("wg_catalog") or {},   # WG/AWG client apps + per-OS resolved installer (download bubble): body → downloads page, icon → direct file
             "node_colors": subs.get("node_colors") or {},   # per-node colour so each server name renders in its panel colour
+            "rawline_enabled": bool(subs.get("rawline_enabled")),
             "langs": {"enabled": langs.get("enabled") or ["en"], "default": langs.get("default") or "en"}}
+
+
+# ── Rawline HTTPS subscription feed (in-memory AES-256-GCM + link builders) ─────────────────────────────────────────
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _CRYPTO_AESGCM
+except Exception:
+    _CRYPTO_AESGCM = None
+
+_AES_SBOX = (
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+)
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1b) & 0xff if (a & 0x80) else (a << 1) & 0xff
+
+
+def _aes256_expand(key):
+    rk = list(key)
+    for i in range(8, 60):
+        t = rk[(i - 1) * 4:i * 4]
+        if i % 8 == 0:
+            t = [_AES_SBOX[t[1]] ^ _AES_RCON[i // 8 - 1], _AES_SBOX[t[2]], _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        elif i % 8 == 4:
+            t = [_AES_SBOX[x] for x in t]
+        base = (i - 8) * 4
+        for j in range(4):
+            rk.append(rk[base + j] ^ t[j])
+    return rk
+
+
+def _aes256_block(rk, block):
+    s = list(block)
+    for i in range(16):
+        s[i] ^= rk[i]
+    for r in range(1, 15):
+        s = [_AES_SBOX[x] for x in s]
+        s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+        if r < 14:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                s[c]     ^= t ^ _xtime(a0 ^ a1)
+                s[c + 1] ^= t ^ _xtime(a1 ^ a2)
+                s[c + 2] ^= t ^ _xtime(a2 ^ a3)
+                s[c + 3] ^= t ^ _xtime(a3 ^ a0)
+        off = r * 16
+        for i in range(16):
+            s[i] ^= rk[off + i]
+    return bytes(s)
+
+
+def _gf_mul(x, y):
+    z = 0
+    v = y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        lsb = v & 1
+        v >>= 1
+        if lsb:
+            v ^= 0xE1000000000000000000000000000000
+    return z
+
+
+def _ghash(h_int, data):
+    y = 0
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        if len(blk) < 16:
+            blk = blk + b"\x00" * (16 - len(blk))
+        y = _gf_mul(y ^ int.from_bytes(blk, "big"), h_int)
+    pad_len = (-len(data)) % 16
+    y = _gf_mul(y ^ len(data) * 8, h_int)
+    return y.to_bytes(16, "big")
+
+
+def _aes_gcm_crypt(rk, iv12, data):
+    out = bytearray(len(data))
+    ctr = int.from_bytes(iv12 + b"\x00\x00\x00\x01", "big")
+    for i in range(0, len(data), 16):
+        ctr += 1
+        ks = _aes256_block(rk, ctr.to_bytes(16, "big"))
+        chunk = data[i:i + 16]
+        for j, b in enumerate(chunk):
+            out[i + j] = b ^ ks[j]
+    return bytes(out)
+
+
+def _aes_gcm_decrypt(key, blob):
+    if len(key) != 32 or len(blob) < 28:
+        raise ValueError("bad aes-gcm input")
+    iv, ct_tag = blob[:12], blob[12:]
+    if _CRYPTO_AESGCM is not None:
+        return _CRYPTO_AESGCM(key).decrypt(iv, ct_tag, None)
+    ct, tag = ct_tag[:-16], ct_tag[-16:]
+    rk = _aes256_expand(key)
+    h_int = int.from_bytes(_aes256_block(rk, b"\x00" * 16), "big")
+    s_j0 = _aes256_block(rk, iv + b"\x00\x00\x00\x01")
+    expected = bytes(a ^ b for a, b in zip(s_j0, _ghash(h_int, ct)))
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("gcm tag mismatch")
+    return _aes_gcm_crypt(rk, iv, ct)
+
+
+def _aes_gcm_encrypt(key, iv, pt):
+    if len(key) != 32 or len(iv) != 12:
+        raise ValueError("bad aes-gcm input")
+    if _CRYPTO_AESGCM is not None:
+        return _CRYPTO_AESGCM(key).encrypt(iv, pt, None)
+    rk = _aes256_expand(key)
+    h_int = int.from_bytes(_aes256_block(rk, b"\x00" * 16), "big")
+    ct = _aes_gcm_crypt(rk, iv, pt)
+    s_j0 = _aes256_block(rk, iv + b"\x00\x00\x00\x01")
+    tag = bytes(a ^ b for a, b in zip(s_j0, _ghash(h_int, ct)))
+    return ct + tag
+
+
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(s):
+    s = str(s or "").strip()
+    if not s:
+        return b""
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+_AWG_ORDER = (
+    "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5",
+    "HeaderProtectionKey", "RandomTrailers", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout",
+    "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "DisableCookies",
+)
+_CONN_TITLE_DEFAULT = "{device}"
+_CONN_TITLE_MAX = 40
+_VK_HASH_RE = re.compile(r"^[0-9A-Za-z_-]{16,}$")
+_CSQTT_LINK_SEED = b"csqtt-chiper-key"
+
+
+def _conn_title(tpl, device="", user="", iface="", node=""):
+    val = {"device": device or user, "user": user, "iface": iface, "node": node}
+    raw = _CONN_TITLE_DEFAULT if tpl is None else str(tpl)
+    t = re.sub(r"\{(device|user|iface|node)\}", lambda m: str(val.get(m.group(1)) or ""), raw)
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", t).strip()
+    if len(t) > _CONN_TITLE_MAX:
+        t = t[:_CONN_TITLE_MAX].strip()
+    return t
+
+
+def _guard_allowed(allowed):
+    s = str(allowed or "").strip()
+    return s if s else "0.0.0.0/0, ::/0"
+
+
+def _build_wg_conf(tgt, sec, addr_ip):
+    priv = str((sec or {}).get("privkey") or "")
+    psk = str((sec or {}).get("psk") or "")
+    if not priv:
+        return ""
+    sub_mask = str(tgt.get("subnet") or "10.0.0.0/24")
+    prefix = sub_mask.split("/", 1)[1] if "/" in sub_mask else "24"
+    ip_str = str(addr_ip or "")
+    address = ip_str if "/" in ip_str else (f"{ip_str}/{prefix}" if ip_str else "")
+    lines = ["[Interface]", f"PrivateKey = {priv}", f"Address = {address}"]
+    dns = tgt.get("dns") or []
+    if dns:
+        lines.append("DNS = " + ", ".join(str(x) for x in dns))
+    lines.append("MTU = " + str(tgt.get("mtu") or 1280))
+    awg = tgt.get("awg") or {}
+    from_idx = _AWG_ORDER.index("HeaderProtectionKey")
+    g31 = awg.get("HeaderProtectionKey") is not None and str(awg.get("HeaderProtectionKey")).strip() != ""
+    for i, k in enumerate(_AWG_ORDER):
+        v = awg.get(k)
+        if v is None or (i >= from_idx and (not g31 or k == "DisableCookies")):
+            continue
+        if k == "RandomTrailers":
+            if not re.match(r"^\s*(0|off)\s*$", str(v), re.I):
+                lines.append(f"{k} = 1")
+            continue
+        lines.append(f"{k} = {v}")
+    ka = tgt.get("keepalive")
+    ka = 25 if (ka is None or ka == "") else ka
+    if g31 and re.match(r"^\s*\d+\s*$", str(ka)) and int(str(ka).strip()) > 0:
+        kn = int(str(ka).strip())
+        ka = f"{kn}-{kn + 10}"
+    lines.extend(["", "[Peer]", f"PublicKey = {tgt.get('server_pubkey') or ''}"])
+    if psk:
+        lines.append(f"PresharedKey = {psk}")
+    lines.extend([
+        f"AllowedIPs = {_guard_allowed(tgt.get('allowed'))}",
+        f"Endpoint = {tgt.get('endpoint') or ''}",
+        f"PersistentKeepalive = {ka}",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _vk_hashes_from(vk_links):
+    out = []
+    for raw in (vk_links or []):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        m = re.search(r"/call/join/([^/?#\s]+)", s)
+        out.append(m.group(1) if m else s)
+    return out
+
+
+def _freeturn_link(tp, raw_conf, vk_links, cs, title):
+    wg_lines = []
+    for ln in str(raw_conf or "").splitlines():
+        ln = re.sub(r"^([ \t]*Endpoint[ \t]*=).*$", r"\1 127.0.0.1:9000", ln)
+        ln = re.sub(r"^(PersistentKeepalive\s*=\s*)(\d+)\s*-\s*\d+$", r"\1\2", ln.strip(), flags=re.I)
+        if not ln or ln[0] in ("#", ";"):
+            continue
+        if re.match(r"^MTU\s*=", ln, re.I):
+            continue
+        wg_lines.append(ln)
+    wg_norm = "\n".join(wg_lines)
+    o = {"v": 1, "provider": "vk", "peer": str(tp.get("listen") or "")}
+    vks = [str(s).strip() for s in (vk_links or []) if str(s or "").strip()]
+    if vks:
+        o["vk"] = ",".join(vks)
+    cs = cs if isinstance(cs, dict) else {}
+    for k in ("n", "spc"):
+        try:
+            v = int(cs.get(k) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if v > 0:
+            o[k] = v
+    tr = str(cs.get("transport") or "").strip()
+    o["transport"] = "udp" if (not tr or tr == "auto") else tr
+    srv_params = str(tp.get("params") or "")
+    m_mode = re.search(r"-mode\s+(\S+)", srv_params)
+    if m_mode and m_mode.group(1) != "udp":
+        o["mode"] = m_mode.group(1)
+        kcp = {}
+        for km, kv in re.findall(r"-kcp-([a-z]+)\s+(\S+)", srv_params):
+            kcp[km] = int(kv) if re.match(r"^-?\d+$", kv) else kv
+        if kcp:
+            o["kcp"] = kcp
+    dns_mode = str(cs.get("dns") or "").strip()
+    if dns_mode and dns_mode != "auto":
+        o["dns"] = dns_mode
+    dnss = str(cs.get("dnss") or "").strip()
+    if dnss:
+        o["dnss"] = dnss
+    wkey = str(tp.get("wrap_key") or "").strip()
+    if wkey:
+        obf = str(cs.get("obfProfile") or "").strip()
+        if not obf or obf == "auto":
+            m_obf = re.search(r"-obf-profile\s+(\S+)", srv_params)
+            obf = m_obf.group(1) if m_obf else "rtpopus"
+        o["obf"] = obf
+        o["key"] = wkey
+    if title:
+        o["name"] = title
+    o["cid"] = "swg-" + re.sub(r"[^0-9A-Za-z]+", "-", str(tp.get("listen") or "peer"))
+    o["wg"] = wg_norm
+    return "freeturn://" + _b64url(json.dumps(o, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _csqtt_seal(payload):
+    pt = payload.encode("utf-8")
+    kh = hashlib.sha256(_CSQTT_LINK_SEED).digest()
+    iv = hmac.new(kh, pt, hashlib.sha256).digest()[:12]
+    ct = _aes_gcm_encrypt(kh, iv, pt)
+    return "csqtt://" + _b64url(iv + ct)
+
+
+def _rawline_links_for_data(data, key_bytes):
+    links = []
+    user_name = ((data.get("user") or {}).get("name")) or ""
+    conn_tpl = data.get("conn_title")
+    vk_links = data.get("vk_links") or ([data["vk_link"]] if data.get("vk_link") else [])
+    vk_hashes = _vk_hashes_from(vk_links)
+    turn_on = bool(data.get("turn_enabled"))
+    tcs = data.get("turn_client_settings") or {}
+    tcat = (data.get("turn_catalog") or {}).get("servers") or []
+    srv_by_port = {}
+    for s in tcat:
+        if isinstance(s, dict) and s.get("id"):
+            srv_by_port[s["id"]] = s
+
+    for peer in (data.get("peers") or []):
+        if peer.get("disabled") or peer.get("expired"):
+            continue
+        sec = None
+        if peer.get("sec"):
+            try:
+                raw_sec = base64.b64decode(peer["sec"])
+                sec = json.loads(_aes_gcm_decrypt(key_bytes, raw_sec).decode("utf-8"))
+            except Exception:
+                continue
+        dev_title = (peer.get("title") or "").strip()
+        for tgt in (peer.get("targets") or []):
+            ty = tgt.get("type") or "wg"
+            node_lbl = tgt.get("node_name") or tgt.get("node") or ""
+            iface_lbl = tgt.get("iface") or ""
+            title = _conn_title(conn_tpl, device=dev_title or (tgt.get("ip") or ""), user=user_name, iface=iface_lbl, node=node_lbl)
+            if ty == "wdtt":
+                w = tgt.get("wdtt") or {}
+                host = str(w.get("endpoint_host") or "")
+                dtls = str(w.get("dtls_port") or "56000")
+                wg_p = str(w.get("wg_port") or "56001")
+                tun = str(w.get("tun_port") or "9000")
+                pwd = str(w.get("password") or "")
+                hs = [h for h in ([w.get("vk_hash")] if w.get("vk_hash") else vk_hashes) if h]
+                uri = f"wdtt://{host}:{dtls}:{wg_p}:{tun}:{pwd}:{','.join(hs)}"
+                if title:
+                    uri += "#" + urllib.parse.quote(title, safe="")
+                links.append(uri)
+                continue
+            if ty == "csqtt":
+                c = tgt.get("csqtt") or {}
+                line = str(c.get("line") or "")
+                if line == "mrtt":
+                    prof = {
+                        "type": "mrtt",
+                        "tag": title or f"MRTT {c.get('endpoint_host') or ''}",
+                        "server": str(c.get("endpoint_host") or ""),
+                        "server_port": int(c.get("port") or 46000),
+                        "password": str(c.get("password") or ""),
+                        "provider": "teams",
+                    }
+                    links.append("rawline://add/" + _b64url(json.dumps(prof, separators=(",", ":"), ensure_ascii=False).encode("utf-8")))
+                elif line and line != "2.1":
+                    hs = [h for h in ([c.get("vk_hash")] if c.get("vk_hash") else vk_hashes) if _VK_HASH_RE.match(str(h))][:6]
+                    p_base = (f"connect?v=2&host={urllib.parse.quote(str(c.get('endpoint_host') or ''), safe='')}"
+                              f"&peer={int(c.get('port') or 46000)}"
+                              + (f"&password={urllib.parse.quote(str(c.get('password') or ''), safe='')}" if c.get("password") else ""))
+                    p_name = f"&name={urllib.parse.quote(title, safe='')}" if title else ""
+                    p25 = p_base + (f"&hashes={'+'.join(urllib.parse.quote(str(h), safe='') for h in hs)}" if hs else "") + p_name
+                    links.append(_csqtt_seal(p25))
+                continue
+
+            if not sec:
+                continue
+            conf = _build_wg_conf(tgt, sec, tgt.get("ip"))
+            if not conf:
+                continue
+            if tgt.get("direct") is not False:
+                named_conf = (f"# Name = {title}\n" if title else "") + conf
+                links.append("rawline://add/" + _b64url(named_conf.encode("utf-8")))
+            if turn_on:
+                for tp in (tgt.get("turn") or []):
+                    if not isinstance(tp, dict):
+                        continue
+                    fork = tp.get("service") or ""
+                    if fork == "samosvalishe":
+                        cs = ((tcs.get(fork) or {}).get("rawline")) or (srv_by_port.get(fork) or {}).get("client_settings") or {}
+                        links.append(_freeturn_link(tp, conf, vk_links, cs, title))
+    return links
+
+
+def read_rawline_sub(state, token, key_b64):
+    """Build the base64-encoded Rawline subscription body + standard subscription headers.
+    Returns (status, body_str, headers_dict) or None when disabled / token unknown."""
+    if not state.enabled():
+        return None
+    subs = state.subscriptions()
+    if not subs.get("rawline_enabled"):
+        return None
+    try:
+        key_bytes = _b64url_decode(key_b64)
+    except Exception:
+        return 400, "invalid key\n", {}
+    if len(key_bytes) != 32:
+        return 400, "invalid key\n", {}
+    data = read_data(state, token)
+    if data is None:
+        return None
+    extra = {"Profile-Update-Interval": "12"}
+    uname = ((data.get("user") or {}).get("name")) or "swgPanel"
+    extra["Profile-Title"] = "base64:" + base64.b64encode(uname.encode("utf-8")).decode("ascii")
+    vol = (data.get("user") or {}).get("volume")
+    if isinstance(vol, dict):
+        used = int(vol.get("used") or 0)
+        total = int(vol.get("limit") or 0)
+        parts = ["upload=0", f"download={used}"]
+        if total > 0:
+            parts.append(f"total={total}")
+        if vol.get("until") and int(vol["until"]) > 1000000000:
+            parts.append(f"expire={int(vol['until'])}")
+        extra["Subscription-Userinfo"] = "; ".join(parts)
+    if data.get("disabled") or data.get("expired"):
+        return 403, "subscription disabled or expired\n", extra
+    links = _rawline_links_for_data(data, key_bytes)
+    body = base64.b64encode("\n".join(links).encode("utf-8")).decode("ascii")
+    return 200, body, extra
 
 
 # ── HTTP ──
@@ -1294,6 +1709,18 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 return self._notfound()
             return self._json(200, {"ok": True, "data": data})
+
+        if path.startswith("/rawline/"):
+            token = path[len("/rawline/"):]
+            if not TOKEN_RE.match(token):
+                return self._notfound()
+            qs = self.path.split("?", 1)[1].split("#", 1)[0] if "?" in self.path else ""
+            key_b64 = (urllib.parse.parse_qs(qs, keep_blank_values=False).get("k") or [""])[0]
+            res = read_rawline_sub(st, token, key_b64)
+            if res is None:
+                return self._notfound()
+            code, body, extra = res
+            return self._send(code, body, "text/plain; charset=utf-8", cache="no-store", extra=extra)
 
         if path == "/" or path == "":
             return self._notfound()
