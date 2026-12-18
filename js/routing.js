@@ -3591,7 +3591,7 @@ export const cardGateway = (node, name) => String((((node || {}).ether_gws) || {
 export const exitProv = x => String((x || {}).provider || "warp");
 /** The kinds this panel can make, by name — a TWIN of the panel's EXIT_PROVIDERS and swg-noded's EXIT_KINDS
  *  (tests/cross_language_twins_selftest.py, s9a F28). */
-export const EXIT_KINDS = ["warp", "profile", "socks5", "warp-masque"];
+export const EXIT_KINDS = ["warp", "profile", "socks5", "warp-masque", "zapret2"];
 /** A Cloudflare WARP account, over WireGuard or over MASQUE (docs/WARP-MASQUE-PLAN.md): one account each, and an edit between
  *  the two is a switch that keeps it — so every "is this a WARP account" question asks this, never `=== "warp"`. */
 export const exitIsWarp = x => exitProv(x) === "warp" || exitProv(x) === "warp-masque";
@@ -3609,7 +3609,7 @@ export const exitIsDialin = x => exitProv(x) === "profile" && !!((x || {}).profi
 export const exitDefaultTitle = ex => exitProv(ex) === "profile" ? ((ex || {}).dialin || exitIsDialin(ex)
     ? (exitIsDialin(ex) ? T("Dial-in exit :{v1}", { v1: ex.profile.listen_port }) : T("Dial-in exit")) : T("Custom exit"))
   : exitProv(ex) === "warp" ? T("WARP exit") : exitProv(ex) === "warp-masque" ? T("WARP exit (MASQUE)")
-  : exitProv(ex) === "socks5" ? T("SOCKS5 exit") : exitProv(ex);
+  : exitProv(ex) === "socks5" ? T("SOCKS5 exit") : exitProv(ex) === "zapret2" ? T("zapret2 (DPI bypass)") : exitProv(ex);
 
 /** Where the traffic of an exit the NODE is routing around goes meanwhile, by its kill-switch — and the plain stalled
  *  sentence — shared by the imported and the adopted arm, so both say it in one set of words (and one set of RU keys). */

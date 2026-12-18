@@ -14488,7 +14488,7 @@ def _fo_log_takeover(roster_path, bid, bname, aname, moved, left, dropped=()):
 # account: one account on two boxes flaps), `cfg_sig` (B's own is derived), `dial_src` (A's box's address) or `profile`
 # (one key on two boxes flips at the provider; B's own, once filled, is kept).
 FO_EXIT_FOLLOW = ("label", "producer", "provider", "device", "enabled", "killswitch", "licence", "socks", "transport",
-                  "backup")                        # an exit's backups (item 18): their copies resolve on B, by the same ids
+                  "zapret2", "backup")             # an exit's backups (item 18): their copies resolve on B, by the same ids
 
 
 def fo_exit_unfilled(x):
@@ -23709,17 +23709,19 @@ def exit_cfg_sig(rec):
         mat["socks"] = _socks_sig_part(rec["socks"])
     if rec.get("provider") == "warp-masque":            # a MASQUE exit's HTTP/3 or HTTP/2 — every other exit keeps its signature
         mat["transport"] = str(rec.get("transport") or "h3")
+    if isinstance(rec.get("zapret2"), dict):            # a zapret2 exit's preset/custom args — every other exit keeps its signature
+        mat["zapret2"] = rec["zapret2"]
     return hashlib.sha256(json.dumps(mat, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
 
 
 # Every kind of imported exit this panel can make, BY NAME (docs/SOCKS5-EXIT-PLAN.md T6). Everything that was not `profile`
 # used to be saved as WARP — so a kind added later, or one stored by a newer panel, silently became a Cloudflare account.
 # A TWIN of swg-noded's EXIT_KINDS and js/routing.js EXIT_KINDS (tests/cross_language_twins_selftest.py, s9a F28).
-EXIT_PROVIDERS = ("warp", "profile", "socks5", "warp-masque")
+EXIT_PROVIDERS = ("warp", "profile", "socks5", "warp-masque", "zapret2")
 # The two WARP kinds: one Cloudflare account each, and an edit between them is a SWITCH that keeps it (WARP-MASQUE-PLAN §4.10).
 WARP_PROVIDERS = ("warp", "warp-masque")
 # The kinds an older node would misread, and the release that first runs each (T27): asked of the node, and of its failover node.
-EXIT_KIND_SINCE = {"socks5": "1.8.11", "warp-masque": "1.8.12"}
+EXIT_KIND_SINCE = {"socks5": "1.8.11", "warp-masque": "1.8.12", "zapret2": "1.8.14"}
 
 # ── THE SOCKS5 EXIT (docs/SOCKS5-EXIT-PLAN.md §6) ───────────────────────────────────────────────────────────────────────────
 # The pinned hev-socks5-tunnel the node runs a SOCKS exit on — a TWIN of swg-noded's HEV_* (tests/socks5_exit_node_selftest.py [1]). The
@@ -23736,6 +23738,56 @@ USQ_OWNER = "SanityProtocol/swg-panel"
 USQ_SHA256 = {"amd64": "51ea456fbf9f211f7be96d0a609eb985c16baebd4035461f4ab0177a6aeea032",
               "arm64": "709aaeefcd2320f65b03440aaaf389514dd9140749bda1234cf117c117183797"}
 USQ_ASSET = {"amd64": "usque-linux-amd64", "arm64": "usque-linux-arm64"}
+# zapret2 (nfqws2), the DPI-bypass exit engine — a TWIN of swg-noded's ZAPRET2_* constants.
+ZAPRET2_TAG = "zapret2-20261218"
+ZAPRET2_OWNER = "SanityProtocol/swg-panel"
+ZAPRET2_SHA256 = {"amd64": "", "arm64": ""}
+ZAPRET2_ASSET = {"amd64": "zapret2-linux-amd64", "arm64": "zapret2-linux-arm64"}
+ZAPRET2_PRESETS = {
+    "balanced": {
+        "label": "Balanced (TLS + QUIC)",
+        "args": "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=4",
+    },
+    "youtube_quic": {
+        "label": "YouTube & QUIC (TLS disorder + QUIC fake)",
+        "args": "--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=6",
+    },
+    "aggressive": {
+        "label": "Aggressive (Fake + Split + Badsum)",
+        "args": "--filter-tcp=80,443 --filter-l7=http,tls --payload=http_req,tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5 --lua-desync=multisplit:pos=1,midsld --new --filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=8",
+    },
+}
+_ZAPRET2_DISALLOWED = ("--daemon", "--pidfile", "--user", "--qnum", "--fwmark", "--debug")
+
+
+def zapret2_resolve(cfg):
+    """Validate a zapret2 exit config dict -> ({mode, preset, args}, '') or (None, err)."""
+    import shlex
+    c = cfg if isinstance(cfg, dict) else {}
+    mode = str(c.get("mode") or "preset").strip()
+    if mode not in ("preset", "custom"):
+        return None, "zapret2 mode must be preset or custom"
+    if mode == "preset":
+        preset = str(c.get("preset") or "balanced").strip()
+        if preset not in ZAPRET2_PRESETS:
+            return None, "unknown zapret2 preset"
+        return {"mode": "preset", "preset": preset, "args": ""}, ""
+    raw = str(c.get("args") or "").strip()
+    if not raw:
+        return None, "enter custom nfqws2 arguments"
+    if len(raw) > 1024 or "\n" in raw or "\r" in raw or "\0" in raw:
+        return None, "nfqws2 arguments must be a single line under 1024 characters"
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        return None, "nfqws2 arguments have an unclosed quote"
+    if not toks:
+        return None, "enter custom nfqws2 arguments"
+    for tok in toks:
+        for bad in _ZAPRET2_DISALLOWED:
+            if tok == bad or tok.startswith(bad + "="):
+                return None, "flag %s is managed by the node and cannot be set here" % bad
+    return {"mode": "custom", "preset": "", "args": raw}, ""
 # The SOCKS password is write-only (T7): the browser never sees it, and sends this to keep the stored one.
 EXIT_PASS_KEEP = "(unchanged — the panel never shows a stored proxy password)"
 # D4: a link this panel cannot make an exit of is refused with a sentence that says where to look instead.
@@ -23888,6 +23940,8 @@ def exit_kind_refusal(snap, kind, name="this node"):
         return None
     if kind == "warp-masque":                         # (a 1.8.12 node without a usque build for its CPU does not list it either)
         return perr("{v1}: this node cannot run WARP over MASQUE — it needs the 1.8.12 update, on amd64 or arm64", v1=name)
+    if kind == "zapret2":
+        return perr("{v1}: this node cannot run zapret2 yet — update the node to 1.8.14", v1=name)
     return perr("{v1}: this node cannot run a SOCKS5 exit yet — update the node to 1.8.11", v1=name)
 
 
@@ -24004,6 +24058,97 @@ _HEV_MIRROR_FAIL = {}                                  # arch -> when its fetch 
 HEV_MIRROR_RETRY_S = 600
 _USQ_MIRROR_LOCK = threading.Lock()
 _USQ_MIRROR_FAIL = {}                                  # usque's, the same shape
+_Z2_MIRROR_LOCK = threading.Lock()
+_Z2_MIRROR_FAIL = {}
+
+_Z2_PROBES = {}
+_Z2_PROBES_LOCK = threading.Lock()
+Z2_PROBE_TTL = 120
+Z2_PROBE_KEEP = 600
+
+
+def _z2_probe_expire(rec, now):
+    if rec["result"] is None and now - rec["at"] > Z2_PROBE_TTL:
+        rec["result"] = {"ok": False, "error": "timed out waiting for node", "candidates": []}
+        rec["done_at"] = now
+
+
+def zapret2_probe_request(nid, exit_id, domains, snap, seen_age, stale_s, now=None):
+    """Arm one isolated zapret2 strategy probe on node `nid`. -> (http status, body)."""
+    now = time.time() if now is None else now
+    if not isinstance(snap, dict) or not snap or seen_age is None or seen_age > stale_s:
+        return 409, {"ok": False, "error": "the node is not reporting — a probe would never be collected", "code": "offline"}
+    _no = exit_kind_refusal(snap, "zapret2")
+    if _no:
+        return 400, {"ok": False, **_no, "code": "unsupported"}
+    doms = [str(d).strip().lower() for d in (domains or ["youtube.com", "discord.com"]) if str(d).strip()][:5]
+    if not doms:
+        doms = ["youtube.com", "discord.com"]
+    for d in doms:
+        if not _SOCKS_HOST_RE.fullmatch(d):
+            return 400, {"ok": False, "error": "invalid domain: " + d[:40], "code": "bad_request"}
+    with _Z2_PROBES_LOCK:
+        cur = _Z2_PROBES.get(nid)
+        if cur:
+            _z2_probe_expire(cur, now)
+            if cur["result"] is None:
+                return 409, {"ok": False, "error": "a zapret2 probe is already running on this node", "code": "busy"}
+        rec = {"id": secrets.token_hex(8), "node": nid, "exit_id": str(exit_id or ""), "domains": doms,
+               "at": now, "sent_at": 0, "result": None, "done_at": 0}
+        _Z2_PROBES[nid] = rec
+        return 200, {"ok": True, "data": {"id": rec["id"], "done": False, "domains": doms, "result": None}}
+
+
+def zapret2_probe_reply(nid, now=None):
+    now = time.time() if now is None else now
+    with _Z2_PROBES_LOCK:
+        rec = _Z2_PROBES.get(nid)
+        if rec is None:
+            return None
+        _z2_probe_expire(rec, now)
+        if rec["result"] is not None:
+            if now - rec["done_at"] > Z2_PROBE_KEEP:
+                _Z2_PROBES.pop(nid, None)
+            return None
+        rec["sent_at"] = rec["sent_at"] or now
+        return {"id": rec["id"], "domains": list(rec["domains"])}
+
+
+def zapret2_probe_absorb(nid, snap, now=None):
+    got = snap.get("zapret2_probe") if isinstance(snap, dict) else None
+    if not isinstance(got, dict):
+        return False
+    now = time.time() if now is None else now
+    with _Z2_PROBES_LOCK:
+        rec = _Z2_PROBES.get(nid)
+        if not rec or rec["result"] is not None or got.get("id") != rec["id"]:
+            return False
+        cands = []
+        for c in (got.get("candidates") or [])[:20]:
+            if isinstance(c, dict):
+                cands.append({
+                    "id": str(c.get("id") or "")[:40],
+                    "label": str(c.get("label") or "")[:80],
+                    "args": str(c.get("args") or "")[:1024],
+                    "ok": bool(c.get("ok")),
+                    "passed": int(c.get("passed") or 0),
+                    "total": int(c.get("total") or 0),
+                    "rtt_ms": c.get("rtt_ms") if isinstance(c.get("rtt_ms"), int) else None,
+                    "detail": str(c.get("detail") or "")[:160],
+                })
+        rec["result"] = {"ok": bool(got.get("ok")), "error": str(got.get("error") or "")[:160], "candidates": cands}
+        rec["done_at"] = now
+        return True
+
+
+def zapret2_probe_status(nid, rid=None, now=None):
+    now = time.time() if now is None else now
+    with _Z2_PROBES_LOCK:
+        rec = _Z2_PROBES.get(nid)
+        if not rec or (rid and rec["id"] != rid):
+            return None
+        _z2_probe_expire(rec, now)
+        return {"id": rec["id"], "done": rec["result"] is not None, "domains": list(rec["domains"]), "result": rec["result"]}
 
 
 def hev_mirror_file(arch):
@@ -24015,6 +24160,11 @@ def hev_mirror_file(arch):
 def usq_mirror_file(arch):
     """usque's, as hev_mirror_file (WARP-MASQUE-PLAN §1.2): the pinned bytes or ""."""
     return _pin_mirror_file(arch, USQ_OWNER, USQ_TAG, USQ_SHA256, USQ_ASSET, _USQ_MIRROR_LOCK, _USQ_MIRROR_FAIL)
+
+
+def z2_mirror_file(arch):
+    """zapret2's nfqws2 binary mirror, as hev_mirror_file."""
+    return _pin_mirror_file(arch, ZAPRET2_OWNER, ZAPRET2_TAG, ZAPRET2_SHA256, ZAPRET2_ASSET, _Z2_MIRROR_LOCK, _Z2_MIRROR_FAIL)
 
 
 def _pin_mirror_file(arch, owner, tag, sums, assets, lock, fail):
@@ -24214,7 +24364,8 @@ def _validate_exits(exits, c, mesh_prefix="swg_", link_ifaces=(), prev=(), nics=
             # it cannot be edited into a name that means something else. `wgx-` and not `swg_` on purpose —
             # `swg_` is the MESH prefix and `exit_device_refusal` refuses it, and `wg*` is what
             # `_node_addrs` strips, which is exactly what keeps this device out of the NIC list.
-            out["device"] = ("s5x-" if str(e.get("provider") or "") == "socks5" else "wgx-") + eid
+            _pv_raw = str(e.get("provider") or "warp")
+            out["device"] = ("s5x-" if _pv_raw == "socks5" else "z2-" if _pv_raw == "zapret2" else "wgx-") + eid
             # Empty is the one legacy default (a record from before `provider` existed is a WARP account). Anything else
             # is named or refused — and an unknown kind ALREADY STORED (a newer panel's, after a downgrade) is kept as it
             # was: refusing it would make the whole list unsavable, including the save that removes it.
@@ -24240,7 +24391,9 @@ def _validate_exits(exits, c, mesh_prefix="swg_", link_ifaces=(), prev=(), nics=
                 e = dict(e, dial_src=(known.get(eid) or {}).get("dial_src") or "")    # stale too (verify F24)
             # …nor a pasted profile and a WARP account (F12): only the two WARP kinds switch in place, keeping the account (§4.10)
             if _was_pv and _was_pv != _pv and not (_was_pv in WARP_PROVIDERS and _pv in WARP_PROVIDERS):
-                return None, ("an exit cannot change between a SOCKS5 proxy and a tunnel — add a new exit instead"
+                return None, ("an exit cannot change between zapret2 and another exit kind — add a new exit instead"
+                              if "zapret2" in (_was_pv, _pv) else
+                              "an exit cannot change between a SOCKS5 proxy and a tunnel — add a new exit instead"
                               if "socks5" in (_was_pv, _pv) else
                               "an exit cannot change between a pasted profile and a WARP account — add a new exit instead")
             # F17 / T27: a new exit, or a switch, of a kind an older node misreads — only where every node that runs it can
@@ -24262,16 +24415,21 @@ def _validate_exits(exits, c, mesh_prefix="swg_", link_ifaces=(), prev=(), nics=
                 # a salt of its own for the signature's password digest (_socks_sig_part), new with every new password
                 _sk["salt"] = _kept.get("salt") if _kept.get("salt") and _kept.get("pass") == _sk["pass"] else secrets.token_hex(8)
                 out["socks"] = _sk
+            if _pv == "zapret2":
+                _z2, _zerr = zapret2_resolve(e.get("zapret2"))
+                if _zerr:
+                    return None, perr("{v1}: {v2}", v1=lbl or out["device"], v2=perr(_zerr))
+                out["zapret2"] = _z2
             # A WARP+ licence is an OPTIONAL upgrade on the account we already registered, never a second
             # thing to enable (§3's naming rule). Kept verbatim; the node applies it and reports what
             # Cloudflare said.
-            out["licence"] = str(e.get("licence") or "").strip()[:64] if _pv != "socks5" else ""
+            out["licence"] = str(e.get("licence") or "").strip()[:64] if _pv not in ("socks5", "zapret2") else ""
             # DECISION 7 — which of the node's own IPs dials this exit. IMPORTED ONLY: an adopted device
             # dials on its own and there is nothing for us to pin (§3.1), so the field is not offered there
             # rather than shown doing nothing. Validated as an address, not merely trimmed — it is spliced
             # into an `ip route ... src` on the node.
             # v1: the proxy is dialled from the default source; usque dials from main's (§5: no `dial_src` for it)
-            _ds = str(e.get("dial_src") or "").strip() if _pv not in ("socks5", "warp-masque") else ""
+            _ds = str(e.get("dial_src") or "").strip() if _pv not in ("socks5", "warp-masque", "zapret2") else ""
             if _ds:
                 try:
                     ipaddress.IPv4Address(_ds)
@@ -34394,6 +34552,20 @@ def api(method, path, qs, body, deps):
                                  (time.time() - _seen) if _seen else None,
                                  max(5, int((_adv.get("node_stale_ms") or 30000) / 1000)))
 
+    if method == "POST" and path == "/api/exit/zapret2-probe":
+        nid = str(body.get("node") or "")
+        nodes = nodes_load(deps["nodes_path"])
+        if nid not in nodes:
+            return 404, {"ok": False, "error": "unknown node", "code": "not_found"}
+        if body.get("id"):
+            _pv = zapret2_probe_status(nid, str(body.get("id")))
+            return (200, {"ok": True, "data": _pv}) if _pv else (404, {"ok": False, "error": "no such probe", "code": "not_found"})
+        _adv = ((deps.get("panel_settings") or {}).get("advanced") or {})
+        _seen = (deps.get("node_seen") or {}).get(nid)
+        return zapret2_probe_request(nid, body.get("exit_id"), body.get("domains"), (deps.get("node_snaps") or {}).get(nid),
+                                     (time.time() - _seen) if _seen else None,
+                                     max(5, int((_adv.get("node_stale_ms") or 30000) / 1000)))
+
     if method == "POST" and path == "/api/peers/update-target":
         # Change ONE deployment's assigned address and/or its client-config overrides.
         #   `ip`        — a real connectivity change (its allowed_ips moves), reconciled on the next sync.
@@ -40526,6 +40698,7 @@ class Handler(BaseHTTPRequestHandler):
         # (node_snaps / node_seen were stamped by _node_sync before the lock — liveness must not wait on it)
         net_probe_absorb(nid, snap)                     # NETWORKS P4: a reachability test's answer, when one rode this snapshot
         exit_test_absorb(nid, snap)                     # …and a SOCKS5 proxy test's
+        zapret2_probe_absorb(nid, snap)
         if not (node.get("endpoint_host") or "").strip():   # mesh needs a dial host — auto-fill from the reported
             _pub = node_public_ip(snap)                      # public IP (operator can still override it later)
             if _pub:
@@ -41968,6 +42141,7 @@ class Handler(BaseHTTPRequestHandler):
         owned_ifaces = sorted((node.get("ifaces") or {}).keys())
         _nprobe = net_probe_reply(nid)
         _xtest = exit_test_reply(nid)
+        _z2probe = zapret2_probe_reply(nid)
         _ltok = _log_tok(self.headers.get("Authorization"))   # this sync's node token: its log posts are read (F1)
         _live = live_reply(nid, tok=_ltok)          # Logs P2: only while a viewer names this node
         _lrange = range_reply(nid, tok=_ltok)       # Logs P3: only while a range download waits on this node
@@ -42078,7 +42252,8 @@ class Handler(BaseHTTPRequestHandler):
                                            # a SOCKS exit's proxy, its password included (over TLS, as a profile's key
                                            # travels) — never the salt, which is the signature's and stays here
                                            **({"socks": {k: x["socks"].get(k) for k in ("host", "port", "user", "pass")}}
-                                              if isinstance(x.get("socks"), dict) else {})}
+                                              if isinstance(x.get("socks"), dict) else {}),
+                                           **({"zapret2": x["zapret2"]} if isinstance(x.get("zapret2"), dict) else {})}
                                           for x in (node.get("exits") or [])
                                           if isinstance(x, dict) and x.get("producer") == "imported"
                                           and not fo_exit_unfilled(x)    # a failover node's exit to fill (§14.3)
@@ -42087,6 +42262,7 @@ class Handler(BaseHTTPRequestHandler):
                                           and not exit_kind_refusal(snap, x.get("provider") or "warp")],
                                 # a SOCKS5 proxy test the operator is running (§6.8) — absent otherwise
                                 **({"exit_test": _xtest} if _xtest else {}),
+                                **({"zapret2_probe": _z2probe} if _z2probe else {}),
                                 # TCP-terminating relay (RELAY-FEATURE-PLAN §7.1). Resolved from the per-link
                                 # mode + the node's CPU cap; {} while every link is on plain `forward`, which
                                 # makes the node tear the relay and its divert down.
@@ -42434,6 +42610,9 @@ class Handler(BaseHTTPRequestHandler):
         elif owner == USQ_OWNER and tag.startswith("usque-"):   # a MASQUE exit's usque: the pin, or nothing (never the turn path)
             dest = usq_mirror_file(arch) if tag == USQ_TAG else ""
             sha = USQ_SHA256.get(arch, "") if dest else ""
+        elif owner == ZAPRET2_OWNER and tag.startswith("zapret2-"):
+            dest = z2_mirror_file(arch) if tag == ZAPRET2_TAG else ""
+            sha = ZAPRET2_SHA256.get(arch, "") if dest else ""
         else:
             if owner == CSQTT_MIRROR_OWNER:
                 owner = _csqtt_mirror_owner(tag)   # MRTT: the node asks under csqtt's key, its versions are kept under upstream's

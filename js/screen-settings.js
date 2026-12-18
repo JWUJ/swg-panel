@@ -4525,6 +4525,7 @@ const exitBadgeOf = (ex, live) => exitProv(ex) === "profile"
       ? ["exawg exawg3", T("val|Custom"), T("AmneziaWG 3.1")]   // i18n-keys: the first of each pair is a CSS class
       : [(live || {}).awg ? "exawg" : "exwg", T("val|Custom")])
   : exitProv(ex) === "socks5" ? ["exsocks", T("val|SOCKS5")]   // i18n-keys: the first is a CSS class — a userspace path, the relay's violet
+  : exitProv(ex) === "zapret2" ? ["exsocks", "zapret2"]
   : !exitIsWarp(ex) ? ["exwg", exitProv(ex)]
   // a MASQUE exit says so under its badge, and which HTTP on hover (WARP-MASQUE-PLAN §4.8): the fourth element, a second line in
   // the grids (exitTypeCell) — one "WARP · MASQUE" pill ran past the Type column into the exit IP (P4-1)
@@ -4952,7 +4953,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
   const [msg, setMsg] = useState("");
   const dirtyRef = useRef(false);
   const isProf = exitProv(v) === "profile", isWarp = exitIsWarp(v), isSocks = exitProv(v) === "socks5";
-  const isMasque = exitProv(v) === "warp-masque";
+  const isMasque = exitProv(v) === "warp-masque", isZ2 = exitProv(v) === "zapret2";
   const [sTxt, setSTxt] = useState(() => socksText(ex));
   const [sTxt0] = useState(() => socksText(ex));
   const [sPass, setSPass] = useState("");
@@ -4980,6 +4981,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
   // to compare against and the operator has to be able to press Save.
   const dirty = isNew || txt !== txt0 || Object.values(dinBlank).some(Boolean)   // a "-" cleared changes no line yet (F12)
     || (isSocks && (sTxt !== sTxt0 || !!sPass))
+    || (isZ2 && JSON.stringify(v.zapret2 || {}) !== JSON.stringify(ex.zapret2 || {}))
     || ["label", "dial_src", "licence", "provider", "transport"].some(k => String(v[k] ?? "") !== String(ex[k] ?? ""))
     || JSON.stringify(v.backup || []) !== JSON.stringify(ex.backup || []);
   // A SWITCH between the WARP kinds (§4.10) keeps the account and restarts the tunnel: said, and asked, before it is saved (Q11)
@@ -5009,7 +5011,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
     const body = { ...v, ...(isProf && out !== profileText(ex) ? { profile_text: out } : { profile_text: "" }),
                    // the server takes a kind switch only when it is asked for here, past the confirm (review F6)
                    ...(switching ? { kind_switch: true } : {}),
-                   ...(isDialin || isSocks ? { dial_src: "" } : {}),
+                   ...(isDialin || isSocks || isZ2 ? { dial_src: "" } : {}),
                    // the proxy: the paste only when it changed, the password only when one was typed (else "keep")
                    ...(isSocks ? { socks_text: sTxt !== sTxt0 ? sTxt.trim() : "",
                                    socks_pass: sPass || (((ex || {}).socks || {}).has_pass ? Store.exitPassKeep : "") } : {}) };
@@ -5055,7 +5057,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
         <div class="field dinmtu"><label>${T("MTU")}</label>
           <input inputmode="numeric" value=${confIfLine(txt, "MTU") ?? ""} placeholder="1280"
             onInput=${e => dinLine("MTU", e.target.value)}/></div>` : null}
-      ${isDialin || isSocks || isMasque || fill ? null : html`<div class="field"><label>${T("Connect from")}</label>
+      ${isDialin || isSocks || isMasque || isZ2 || fill ? null : html`<div class="field"><label>${T("Connect from")}</label>
         <${NodeIpPick} ips=${node.ips || []} value=${v.dial_src || ""} onChange=${ip => set({ dial_src: ip })} auto=${T("val|Auto")}/></div>`}
     </div>
     ${isDialin && !isNew ? html`<${DialinParams} edit proto=${dinProto} onAwg=${dinAwgSet} mtu=${confIfLine(txt, "MTU") || ""}
@@ -5074,6 +5076,7 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
             : null}</div>`
       : isSocks ? html`<${SocksExitFields} node=${node} ex=${ex} isNew=${isNew} sTxt=${sTxt} setSTxt=${setSTxt}
           sPass=${sPass} setSPass=${setSPass} dirtyRef=${dirtyRef}/>`
+      : isZ2 ? html`<${Zapret2ExitFields} node=${node} ex=${ex} v=${v} set=${set}/>`
       : !isWarp ? html`<p class="hint">${T("This panel does not know this kind of exit. It is kept as it is; you can switch it off or remove it.")}</p>`
       : html`<${WarpTransport} node=${node} v=${v} ex=${ex} set=${set} live=${(stored.live || {})}/>
         <div class="field"><label>${T("WARP+ licence key")}</label>
@@ -5099,6 +5102,77 @@ function ExitEditSheet({ node, ex, isNew, escrowOn, goSection, onSave, onClose, 
    traffic moves back by itself once it works again; with none working, its kill-switch decides as before. Chained pickers — the
    order is the position, and the next appears once one is chosen. The list is this exit's own: a backup's own backups are not
    followed, so two exits may back each other up. Only exits this panel creates take part (the server refuses the rest). */
+const Z2_PRESETS = [
+  { value: "balanced", label: "Balanced (TLS + QUIC)" },
+  { value: "youtube_quic", label: "YouTube & QUIC (TLS disorder + QUIC fake)" },
+  { value: "aggressive", label: "Aggressive (Fake + Split + Badsum)" },
+];
+
+function Zapret2ExitFields({ node, ex, v, set }) {
+  const z2 = v.zapret2 || { mode: "preset", preset: "balanced", args: "" };
+  const setZ2 = patch => set({ zapret2: { ...z2, ...patch } });
+  const [doms, setDoms] = useState("youtube.com, discord.com");
+  const [probing, setProbing] = useState(false);
+  const [probeErr, setProbeErr] = useState("");
+  const [probeRes, setProbeRes] = useState(null);
+  const runProbe = async () => {
+    setProbing(true); setProbeErr(""); setProbeRes(null);
+    const list = doms.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).slice(0, 5);
+    const r = await api("POST", "/api/exit/zapret2-probe", { node: node.id, exit_id: ex.id, domains: list });
+    if (!r || !r.ok || !r.data) { setProbing(false); return setProbeErr((r && r.error) || T("Probe failed")); }
+    const rid = r.data.id;
+    for (let i = 0; i < 45; i++) {
+      await new Promise(ok => setTimeout(ok, 2000));
+      const p = await api("POST", "/api/exit/zapret2-probe", { node: node.id, id: rid });
+      if (p && p.ok && p.data && p.data.done) { setProbing(false); return setProbeRes(p.data.result); }
+    }
+    setProbing(false); setProbeErr(T("Timed out waiting for node"));
+  };
+  const applyCand = c => {
+    const p = Z2_PRESETS.find(x => x.value === c.id);
+    if (p) setZ2({ mode: "preset", preset: p.value, args: "" });
+    else setZ2({ mode: "custom", preset: "", args: c.args });
+  };
+  return html`<div>
+    <div class="field"><label>${T("Strategy mode")}</label>
+      <div class="seg">
+        ${seg(z2.mode !== "custom", T("Preset"), () => setZ2({ mode: "preset", preset: z2.preset || "balanced" }))}
+        ${seg(z2.mode === "custom", T("Custom args"), () => setZ2({ mode: "custom" }))}
+      </div>
+    </div>
+    ${z2.mode !== "custom"
+      ? html`<div class="field"><label>${T("Preset")}</label>
+          <${Dropdown} value=${z2.preset || "balanced"} options=${Z2_PRESETS} onChange=${val => setZ2({ mode: "preset", preset: val, args: "" })}/>
+        </div>`
+      : html`<div class="field"><label>${T("nfqws2 arguments")}</label>
+          <textarea class="exprof" rows="3" spellcheck="false" value=${z2.args || ""}
+            placeholder="--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=multisplit:pos=1,midsld"
+            onInput=${e => setZ2({ mode: "custom", args: e.target.value })}/>
+          <div class="hint">${T("Passed directly to nfqws2. --qnum, --fwmark and --lua-init are managed by the node.")}</div>
+        </div>`}
+    <div class="field">
+      <label>${T("Auto-tune strategy")}</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input value=${doms} onInput=${e => setDoms(e.target.value)} placeholder="youtube.com, discord.com" style="flex:1"/>
+        <button type="button" class="btn" disabled=${probing} onClick=${runProbe}>
+          ${probing ? T("Testing…") : T("Auto-tune")}
+        </button>
+      </div>
+      <div class="hint">${T("Tests candidate strategies on this node in an isolated NFQUEUE without interrupting live clients.")}</div>
+      ${probeErr ? html`<div class="err" style="margin-top:6px">${probeErr}</div>` : null}
+      ${probeRes && probeRes.candidates ? html`<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+        ${probeRes.candidates.map(c => html`<div key=${c.id} style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--bd);border-radius:6px">
+          <div>
+            <b>${c.label}</b> <span class="hint">(${c.passed}/${c.total}${c.rtt_ms != null ? ", " + c.rtt_ms + " ms" : ""})</span>
+            ${c.detail ? html`<div class="hint">${c.detail}</div>` : null}
+          </div>
+          <button type="button" class="btn btn-sm" onClick=${() => applyCand(c)}>${T("Apply")}</button>
+        </div>`)}
+      </div>` : null}
+    </div>
+  </div>`;
+}
+
 function ExitBackupPick({ node, opts, value, onChange }) {
   const name = x => (x.label || exitDefaultTitle(x)) + (x.enabled === false ? " " + T("(off)") : "");
   const sr = ((Store.stats || {})[node.id] || {}).smartroute;
@@ -5289,7 +5363,7 @@ export function NodeExitsForm({ node, vals, set, onBlock, goSection, escrowOn, s
     // unhealthy. So the sheet opens on an UNSAVED record and the save is what appends it. A WARP account
     // too, now: WireGuard or MASQUE is chosen there first (WARP-MASQUE-PLAN Q1) — every kind offered opens a sheet.
     if (p2.dialin) return openDialin(rec);
-    if (p2.provider === "profile" || p2.provider === "socks5") return openEdit(rec, true);
+    if (p2.provider === "profile" || p2.provider === "socks5" || p2.provider === "zapret2") return openEdit(rec, true);
     if (p2.provider === "warp") return openEdit(rec, true);    // WireGuard or MASQUE is chosen at create (WARP-MASQUE-PLAN Q1)
     write([...exits, rec]);
   };
@@ -5299,6 +5373,7 @@ export function NodeExitsForm({ node, vals, set, onBlock, goSection, escrowOn, s
     [T("Paste a custom config"), { producer: "imported", provider: "profile", profile_text: "" }, T("A WireGuard or AmneziaWG profile from anywhere else")],
     [T("Add a dial-in exit"), { producer: "imported", provider: "profile", profile_text: "", dialin: true }, T("An upstream that connects to this node, such as a router behind NAT")],
     [T("Add a SOCKS5 proxy"), { producer: "imported", provider: "socks5", socks_text: "", socks_pass: "" }, T("A SOCKS5 proxy's address and login")],
+    [T("Add a zapret2 exit"), { producer: "imported", provider: "zapret2", zapret2: { mode: "preset", preset: "balanced", args: "" } }, T("Local DPI bypass via nfqws2 (no foreign server)")],
   ];
   const del = ex => openConfirm({
     title: T("Remove this exit?"), confirmLabel: T("Remove"), danger: true,

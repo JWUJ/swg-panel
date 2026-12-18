@@ -27,6 +27,7 @@ FROM ${BASE_REGISTRY}/golang:1.25-bookworm AS build
 # it is the same source as the published bare-metal asset, not the same bytes (that one: forks/amneziawg-go/build.sh).
 ARG AWG_GO_REF=v3.1.20260828
 RUN apt-get update && apt-get install -y --no-install-recommends git make build-essential \
+      pkg-config libnetfilter-queue-dev libnfnetlink-dev libmnl-dev zlib1g-dev libluajit-5.1-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # userspace WireGuard/AmneziaWG datapath
@@ -41,6 +42,14 @@ RUN for i in 1 2 3 4 5; do git clone --depth=1 https://github.com/amnezia-vpn/am
  && make -C amneziawg-tools/src \
  && make -C amneziawg-tools/src install DESTDIR=/out PREFIX=/usr WITH_BASHCOMPLETION=no WITH_SYSTEMDUNITS=no WITH_WGQUICK=yes \
  && test -x /out/usr/bin/awg && test -x /out/usr/bin/awg-quick
+# nfqws2 (zapret v2 DPI-bypass exit engine) + its Lua strategy libraries
+RUN for i in 1 2 3 4 5; do git clone --depth=1 https://github.com/bol-van/zapret2 && break \
+      || { echo "git clone zapret2 failed (attempt $i) — retrying"; sleep 3; rm -rf zapret2; }; done \
+ && make -C zapret2/nfq2 \
+ && install -D -m 0755 zapret2/nfq2/nfqws2 /out/usr/bin/nfqws2 \
+ && { strip /out/usr/bin/nfqws2 || true; } \
+ && mkdir -p /out/opt/zapret2/lua && cp -a zapret2/lua/*.lua /out/opt/zapret2/lua/ \
+ && test -x /out/usr/bin/nfqws2
 
 FROM ${BASE_REGISTRY}/python:3.12-slim
 ARG TARGETARCH=amd64
@@ -54,6 +63,7 @@ ARG TARGETARCH=amd64
 # svo-im and nixos, 1.8.7 qualification PART 3). tests/nix_node_path_selftest.py holds this list to the daemon's commands.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       iproute2 iptables nftables ipset dnsmasq ca-certificates procps curl util-linux wireguard-tools iputils-ping \
+      libnetfilter-queue1 libluajit-5.1-2 zlib1g \
  && case "$TARGETARCH" in amd64) A=x86_64;; arm64) A=aarch64;; *) A=x86_64;; esac \
  && curl -fsSL "https://download.docker.com/linux/static/stable/${A}/docker-27.3.1.tgz" -o /tmp/d.tgz \
  && tar -xzf /tmp/d.tgz -C /tmp && install /tmp/docker/docker /usr/bin/docker \
@@ -61,6 +71,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=build /out/amneziawg-go /usr/bin/amneziawg-go
 COPY --from=build /out/usr/bin/awg /usr/bin/awg
 COPY --from=build /out/usr/bin/awg-quick /usr/bin/awg-quick
+COPY --from=build /out/usr/bin/nfqws2 /usr/bin/nfqws2
+COPY --from=build /out/opt/zapret2/lua /opt/zapret2/lua
 WORKDIR /opt
 COPY swg-agent /opt/swg-agent/swg-agent
 COPY swg-noded /opt/swg-noded/swg-noded
