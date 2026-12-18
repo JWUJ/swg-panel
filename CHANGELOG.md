@@ -3,6 +3,19 @@
 All notable user-facing changes to **swgPanel**. This file starts at `1.3.11-beta`;
 earlier releases predate the changelog — see the git history. · Русский: [CHANGELOG.ru.md](CHANGELOG.ru.md)
 
+## [1.8.15-beta] — 2026-12-18
+
+### Added
+
+- **Telegram bot (`swg-tg`) proxy and SOCKS5 exit routing.** Added pure-Python stdlib SOCKS5 (`socks5`/`socks5h`,
+  RFC 1929 auth) and HTTP `CONNECT` proxy support, custom Bot API URL (`api_base`), and automatic fallback across
+  direct connection, configured proxy URL, and active node `socks5` exits (`Auto`, `Panel SOCKS5 exit`,
+  `Custom proxy`, `Direct only` in Settings → Integrations → Telegram Bot).
+
+### Fixed
+
+- **zapret2 exit UI.** Fixed `ReferenceError: seg is not defined` in `Zapret2ExitFields`.
+
 ## [1.8.14-beta] — 2026-12-18
 
 ### Added
