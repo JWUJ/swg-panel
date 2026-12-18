@@ -2503,6 +2503,7 @@ export function PanelSettingsScreen() {
   const subCfg = ps.subscriptions || {};
   const [subsOn, setSubsOn] = useState(!!subCfg.enabled);
   const [autoGen, setAutoGen] = useState(!!subCfg.auto_generate);   // auto-mint a subscription link for each new user
+  const [rawlineSubOn, setRawlineSubOn] = useState(!!subCfg.rawline_enabled);
   const subLangCfg = (subCfg.languages && typeof subCfg.languages === "object") ? subCfg.languages : {};
   const [subLangs, setSubLangs] = useState((subLangCfg.enabled && subLangCfg.enabled.length) ? [...subLangCfg.enabled] : ["en"]);
   const [subLangDef, setSubLangDef] = useState(subLangCfg.default || "en");
@@ -2619,7 +2620,7 @@ export function PanelSettingsScreen() {
         custom_lists_enabled: customEnabled,
         geo_update: { every_days: Math.max(0, Math.min(30, parseInt(guEvery) || 0)), at: guAt },
         store_configs: sc === "off" ? "off" : "encrypted",
-        subscriptions: { enabled: subsOn, auto_generate: autoGen,   // base_url + serve now live in Access & TLS (access.sub/access.tls)
+        subscriptions: { enabled: subsOn, auto_generate: autoGen, rawline_enabled: rawlineSubOn,   // base_url + serve now live in Access & TLS (access.sub/access.tls)
           languages: { enabled: subLangs, default: subLangDef } },
         throughput_perspective: tput,
         throughput_units: tunit,
@@ -2948,7 +2949,7 @@ const sectionLabel = k => ({
     sec === "geo" ? geoDirty() || nbDirty() || pokDirty() :
     sec === "defaults" ? (dns !== (idf.dns || []).join(", ") || mtu !== String(idf.mtu || 1280) || ka !== String(idf.keepalive || 25) || JSON.stringify(ifaceColorOverrides()) !== JSON.stringify(ifaceOvFrom(ps.iface_colors)) || JSON.stringify(statusCondsOut()) !== JSON.stringify({ blocked: (ps.status_conditions || {}).blocked !== false, faulty: (ps.status_conditions || {}).faulty !== false }) || JSON.stringify(awgTrim(awgDef)) !== JSON.stringify(awgTrim(idf.awg_params || {})) || JSON.stringify(awg3Trim(awg3Def)) !== JSON.stringify(awg3Trim(idf.awg3_params)) || reachDef !== (idf.reach || "user") || awgGenDef !== (idf.awg_gen === "3.1" ? "3.1" : "2.0") || (ivkEscrow !== null && ivkEscrow !== ivkEscrowInit)) :
     sec === "configs" ? (sc !== _scMode || connDirty()) :
-    sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || warnDays !== String(ps.expiry_warn_days == null ? 3 : ps.expiry_warn_days) || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
+    sec === "subs" ? (subsOn !== !!subCfg.enabled || autoGen !== !!subCfg.auto_generate || rawlineSubOn !== !!subCfg.rawline_enabled || warnDays !== String(ps.expiry_warn_days == null ? 3 : ps.expiry_warn_days) || JSON.stringify([...subLangs].sort()) !== JSON.stringify([...(subLangCfg.enabled || ["en"])].sort()) || subLangDef !== (subLangCfg.default || "en")) :
     sec === "display" ? (dispDirty() || tzDirty() || dataDirty()) :
     sec === "logs" ? (logDirty() || logMbPDirty()) :
     sec === "mesh" ? (showLans !== (ps.show_node_lans !== false) || nodeGz !== (ps.node_gzip === true) || normScanAllow(scanAllow).join(",") !== (ps.scan_allow || []).join(",")) :
@@ -3572,6 +3573,9 @@ const sectionLabel = k => ({
           <div class="field"><label class="ivk-esc-row toggle-row"><${Switch} on=${autoGen} disabled=${!subsOn} onChange=${setAutoGen}/>
             <span>${T("Auto-generate subscription links for new users")}</span></label>
             <div class="hint">${T("When you create a user, mint their subscription link automatically, in the background (user creation stays instant). Needs the encryption key unlocked at that moment; otherwise the link is created the next time you open that user with the key unlocked.")}</div></div>
+          <div class="field"><label class="ivk-esc-row toggle-row"><${Switch} on=${rawlineSubOn} disabled=${!subsOn} onChange=${setRawlineSubOn}/>
+            <span>${T("Enable Rawline subscription links")}</span></label>
+            <div class="hint">${T("Shows a Rawline subscription button & QR on the user's subscription page so Rawline / RawlineMobile can import and auto-update all active servers via HTTPS. The unlock key rides in that subscription URL (decrypted in memory on request, never stored on disk).")}</div></div>
           <div class="seclabel">${T("Access expiry")}</div>
           <p class="hint" style="margin:0 0 12px">${Trich("A subscription or device with an expiry date shows an orange *about to expire* warning this many days ahead.")}</p>
           <div class="field" style="max-width:340px"><label>${T("Warn before expiry (days)")}</label><input type="text" inputmode="numeric" value=${warnDays} onDblClick=${e => e.target.select()} onInput=${e => { let v = e.target.value.replace(/[^0-9]/g, ""); if (+v > 365) v = "365"; setWarnDays(v); }} placeholder=${T("Default: 3 (0 = warn only once expired)")}/></div>

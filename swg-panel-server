@@ -5842,6 +5842,7 @@ def write_sub_serve(deps, base_alt=""):
     # without reading panel-settings.json (which also holds webhook secrets). Neither is a secret: vk_link is
     # embedded in every turn config a client already receives.
     out = {"enabled": bool(subs.get("enabled")),
+           "rawline_enabled": bool(subs.get("rawline_enabled")),
            "serve": serve,
            "turn_enabled": ps.get("turn_enabled") is not False,
            "vk_link": (ps.get("vk_link") or ""),
@@ -31110,6 +31111,7 @@ def api(method, path, qs, body, deps):
             cur["subscriptions"] = {
                 "enabled": bool(sub.get("enabled")),
                 "auto_generate": bool(sub.get("auto_generate")),   # mint a subscription link for each new user (browser fires it in the background)
+                "rawline_enabled": bool(sub.get("rawline_enabled")),
                 "base_url": (sub.get("base_url") if "base_url" in sub else _cursub.get("base_url")) or "",
                 "serve": (sub.get("serve") if isinstance(sub.get("serve"), dict) else _cursub.get("serve")) or {},
                 "languages": {"enabled": _en, "default": _def}}

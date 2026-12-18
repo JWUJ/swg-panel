@@ -67,6 +67,16 @@
       laluneSteps25: ["1. Open *{app}*", "2. Add a profile and choose the *CSQTTR* protocol", "3. *Paste* the copied link", "4. Save, then connect"],
       // Rawline / RawlineMobile on a csqtt 2.5 / 2.6 server: its download bubble's caveat (their 2.5.0 client lacks our small-UDP fixes)
       rawlineNote25: "On a {srv} server, uploads of many small packets (QUIC, a VPN inside the VPN) are slower in {app} than in the CSQTT app.",
+      rawlineSubBtn: "Rawline sub",
+      rawlineSubTitle: "Rawline subscription",
+      rawlineSubDesc: "Import and auto-update all {n} active connections in Rawline / RawlineMobile.",
+      rawlineSubCopy: "Copy subscription URL",
+      rawlineSubOpen: "Open in Rawline",
+      rawlineSubSteps: [
+        "1. Copy the subscription URL above (or scan the QR in RawlineMobile).",
+        "2. In Rawline: Subscriptions → Add → paste the link (or «+» → From URL / QR on Android).",
+        "3. Refresh the subscription — all active servers will appear and update automatically."
+      ],
       // VK TURN Proxy (iPhone) on a csqtt 2.5 / 2.6 server: an older build adds it as a 2.1 one, which does not connect
       iosNote25: "A {srv} server needs {app} build 486 or newer. If yours is older, update it in TestFlight before you open the link.",
       // a note in an app's download bubble, by catalog id
@@ -157,6 +167,16 @@
                        windows: ["1. Скачайте *csq-socks* и распакуйте архив", "2. Откройте *PowerShell* в этой папке", "3. Выполните .\\csq-socks set, вставьте скопированную ссылку и нажмите Enter", "4. Выполните .\\csq-socks up — SOCKS5-прокси на 127.0.0.1:1089, или .\\csq-socks tun в PowerShell от имени администратора, чтобы весь трафик шёл через туннель"] },
       laluneSteps25: ["1. Откройте *{app}*", "2. Добавьте профиль и выберите протокол *CSQTTR*", "3. *Вставьте* скопированную ссылку", "4. Сохраните и подключитесь"],
       rawlineNote25: "На сервере {srv} отдача множества мелких пакетов (QUIC, VPN внутри VPN) в {app} медленнее, чем в приложении CSQTT.",
+      rawlineSubBtn: "Подписка Rawline",
+      rawlineSubTitle: "Подписка для Rawline",
+      rawlineSubDesc: "Импортируйте и автообновляйте все активные подключения ({n}) в Rawline / RawlineMobile.",
+      rawlineSubCopy: "Скопировать ссылку подписки",
+      rawlineSubOpen: "Открыть в Rawline",
+      rawlineSubSteps: [
+        "1. Скопируйте ссылку подписки выше (или отсканируйте QR в RawlineMobile).",
+        "2. В Rawline: Подписки → Добавить → вставьте ссылку (на Android: «+» → По ссылке / QR).",
+        "3. Обновите подписку — все активные серверы появятся и будут обновляться автоматически."
+      ],
       iosNote25: "Серверу {srv} нужна сборка {app} 486 или новее. Если ваша старее, обновите её в TestFlight и только потом открывайте ссылку.",
       dlNotes: { "mcrf@android": "Нужен Android 10 или новее. При первом запуске MCRF скачивает свои движки (для CSQTT / WDTT — около 11 МБ) — разрешите это." },
       dlNotesWg: { "mcrf@android": "Нужен Android 10 или новее." },
@@ -855,7 +875,7 @@
   // OTHER means (×/Esc/backdrop/outside) pops that entry itself (disarmOverlayBack) so history stays balanced. Only one
   // hint is open at a time, and a transition (choice → walkthrough) REUSES the one entry (arm is idempotent) — no churn.
   var _ovArmed = false;
-  function closeAllHints() { clearFit(); closePasteHint(); closeLinkImportHint(); closeVktgzChoice(); closeVktgzHint(); closeCliHint(); closeConfigPicker(); }
+  function closeAllHints() { clearFit(); closePasteHint(); closeLinkImportHint(); closeVktgzChoice(); closeVktgzHint(); closeCliHint(); closeConfigPicker(); closeRawlineModal(); }
   function _ovOnPop() { _ovArmed = false; window.removeEventListener("popstate", _ovOnPop); closeAllHints(); }
   // This page owns its scroll position (the pager in portrait, the document in landscape) and the only history
   // entries it ever pushes are the overlay ones. Leaving restoration on `auto` meant closing an overlay ran a
@@ -1020,7 +1040,7 @@
   // username, and follows it into the collapsed sticky bar for free because it sits in the same row.
   // The slot is ZERO-WIDTH: the name has to stay centred on the VIEWPORT, so the button must contribute no
   // width to the centring and simply overflow to the right of it.
-  function headerSwitch(onOpen) {
+  function headerSwitch(onOpen, onRawline) {
     var who = document.getElementById("who"); if (!who) return null;
     var row = (who.parentNode && who.parentNode.classList && who.parentNode.classList.contains("who-row"))
             ? who.parentNode : null;
@@ -1028,11 +1048,74 @@
     var slot = row.querySelector(".who-switch");
     if (!slot) { slot = el("span", "who-switch"); row.appendChild(slot); }
     slot.textContent = "";                                   // a rebuild (lang/theme) re-makes the button
-    if (!onOpen) return null;
-    var b = el("button", "pswitch pswitch-head", t("connections")); b.type = "button";
-    b.setAttribute("aria-label", t("pickOpen"));
-    b.onclick = onOpen; slot.appendChild(b);
-    return b;
+    var mainBtn = null;
+    if (onOpen) {
+      var b = el("button", "pswitch pswitch-head", t("connections")); b.type = "button";
+      b.setAttribute("aria-label", t("pickOpen"));
+      b.onclick = onOpen; slot.appendChild(b);
+      mainBtn = b;
+    }
+    if (onRawline) {
+      var rb = el("button", "pswitch rawline-sub-btn", t("rawlineSubBtn")); rb.type = "button";
+      rb.setAttribute("aria-label", t("rawlineSubTitle"));
+      rb.onclick = onRawline; slot.appendChild(rb);
+    }
+    return mainBtn;
+  }
+
+  var _rlOv = null;
+  function closeRawlineModal() {
+    if (!_rlOv) return;
+    var ov = _rlOv; _rlOv = null;
+    try { ov.remove(); } catch (_) {}
+    document.removeEventListener("keydown", _rlKey, true);
+  }
+  function _rlKey(e) {
+    if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); dismissHints(); }
+  }
+  function openRawlineSubModal(subUrl, count) {
+    closeAllHints();
+    armOverlayBack();
+    var ov = el("div", "ih-overlay rl-overlay");
+    ov.onclick = function (e) { if (e.target === ov) dismissHints(); };
+    var x = el("button", "ih-close", "\u00d7"); x.type = "button"; x.setAttribute("aria-label", t("close"));
+    x.onclick = function () { dismissHints(); };
+    ov.appendChild(x);
+    var box = el("div", "rl-modal");
+    box.onclick = function (e) { e.stopPropagation(); };
+    var ttl = el("div", "rl-title", t("rawlineSubTitle"));
+    box.appendChild(ttl);
+    box.appendChild(el("p", "rl-desc", t("rawlineSubDesc").replace("{n}", String(count))));
+    var qrWrap = el("div", "rl-qr");
+    var img = document.createElement("img");
+    img.alt = "QR";
+    img.src = qrDataURL(subUrl, 240);
+    qrWrap.appendChild(img);
+    box.appendChild(qrWrap);
+    var acts = el("div", "rl-acts");
+    var copyBtn = el("button", "rl-btn rl-btn-prim", t("rawlineSubCopy")); copyBtn.type = "button";
+    copyBtn.onclick = function () {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(subUrl).then(function () { showToast(t("copiedClip")); }).catch(function () { showToast(t("copyFailed")); });
+      } else {
+        showToast(t("copyFailed"));
+      }
+    };
+    acts.appendChild(copyBtn);
+    var openBtn = el("a", "rl-btn", t("rawlineSubOpen"));
+    openBtn.href = "rawline://install-config?url=" + encodeURIComponent(subUrl);
+    openBtn.onclick = function () {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(subUrl).catch(function () {});
+    };
+    acts.appendChild(openBtn);
+    box.appendChild(acts);
+    var steps = el("div", "rl-steps");
+    (t("rawlineSubSteps") || []).forEach(function (s) { steps.appendChild(el("div", "rl-step", s)); });
+    box.appendChild(steps);
+    ov.appendChild(box);
+    document.body.appendChild(ov);
+    _rlOv = ov;
+    document.addEventListener("keydown", _rlKey, true);
   }
   // ── Jump picker — any config in two taps ────────────────────────────────────────────────────────────────
   // The pager is a grid: up/down walks the peers, left/right walks that peer's deployments. Reaching the fifth
@@ -3393,9 +3476,35 @@
       };
       // ⚠️ A single config USED TO mean no picker at all — nothing to choose between. With a networks page there are still two
       // places to be, and it is the one nothing else leads to, so the button is offered for it as well.
+      var rawlineCount = 0;
+      if (data.rawline_enabled) {
+        liveRows.forEach(function (r) {
+          (r.peer.targets || []).forEach(function (tg) {
+            if (tg.type === "wdtt") { rawlineCount++; return; }
+            if (tg.type === "csqtt") {
+              var ln = (tg.csqtt && tg.csqtt.line) || "";
+              if (ln && ln !== "2.1") rawlineCount++;
+              return;
+            }
+            if (r.secret && tg.direct !== false) rawlineCount++;
+            if (r.secret && data.turn_enabled) {
+              (tg.turn || []).forEach(function (tp) { if (tp && tp.service === "samosvalishe") rawlineCount++; });
+            }
+          });
+        });
+      }
+      var rawlineUrl = "";
+      if (rawlineCount > 0) {
+        var _seg = location.pathname.split("/").filter(Boolean);
+        var _tok = _seg.length ? _seg[_seg.length - 1] : "";
+        var _key = (location.hash || "").replace(/^#/, "").trim();
+        if (_tok && _key) {
+          rawlineUrl = new URL("rawline/" + encodeURIComponent(_tok) + "?k=" + encodeURIComponent(_key), location.href.split("#")[0]).toString();
+        }
+      }
       var pickOn = pickTotal > 1 || netsIdx >= 0;
       var pickWire = pickOn && !subLayout();   // the PC / tablet layouts list the connections instead of a picker
-      headerSwitch(pickWire ? openPicker : null);   // one button beside the username (wide layout only)
+      headerSwitch(pickWire ? openPicker : null, rawlineUrl ? function () { openRawlineSubModal(rawlineUrl, rawlineCount); } : null);   // one button beside the username (wide layout only)
       if (pickWire) {
         pages.forEach(function (pg) {
           Array.prototype.forEach.call(pg.querySelectorAll("[data-pick]"), function (trg) {

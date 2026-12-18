@@ -8654,6 +8654,10 @@ export const PLURALS = {
   // Kept in the table anyway rather than special-cased in code: the noun table is where plural lives.
   vCPU: ["vCPU", "vCPU", "vCPU"],
   CPU: ["CPU", "CPU", "CPU"],
+  "Enable Rawline subscription links": "Включить ссылки подписок для Rawline",
+  "Shows a Rawline subscription button & QR on the user's subscription page so Rawline / RawlineMobile can import and auto-update all active servers via HTTPS. The unlock key rides in that subscription URL (decrypted in memory on request, never stored on disk).":
+    "Показывает кнопку и QR-код подписки Rawline на странице пользователя, чтобы Rawline / RawlineMobile могли импортировать и автообновлять все активные серверы по HTTPS. Ключ расшифровки передаётся в самой ссылке (расшифровывается в памяти при запросе и не сохраняется на диск).",
+
   // the port-scan tile: «3 источника · за 24 ч». Was "source" + (n===1?"":"s"), an English-only plural.
   source: ["источник", "источника", "источников"],   // T-10's transfer summary counts stored client configs
 
