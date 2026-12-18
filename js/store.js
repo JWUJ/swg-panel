@@ -162,6 +162,7 @@ export const api = {
   apiWebhookSave(b) { return this.post("/api/integrations/webhook", b); },
   apiWebhookDelete(id) { return this.post("/api/integrations/webhook/delete", { id }); },
   apiWebhookTest(id) { return this.post("/api/integrations/webhook/test", { id }); },
+  telegramSave(b) { return this.post("/api/integrations/telegram", b); },
   routingReset(b) { return this.post("/api/node/routing-reset", b); },   // per-node: wipe + rebuild + re-pull all smart-routing state
   awgLoad(b) { return this.post("/api/node/awg-load", b); },   // "Load now": swap in the AmneziaWG module an update installed
   asnCount(n) { return this.get("/api/asn?n=" + encodeURIComponent(n)); },   // resolve an ASN → prefix count (live editor feedback)

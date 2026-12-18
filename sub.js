@@ -3712,6 +3712,16 @@
   if (!window.crypto || !crypto.subtle) {
     showState(t("unsupported"), t("unsupportedSub"));
   } else {
+    try {
+      var tgApp = window.Telegram && window.Telegram.WebApp;
+      if (tgApp && tgApp.initData) {
+        tgApp.ready();
+        tgApp.expand();
+        if (!_ls("swgsub-theme") && (tgApp.colorScheme === "light" || tgApp.colorScheme === "dark")) {
+          document.documentElement.setAttribute("data-theme", tgApp.colorScheme);
+        }
+      }
+    } catch (_) {}
     start();
   }
 })();

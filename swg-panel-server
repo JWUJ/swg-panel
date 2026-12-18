@@ -133,6 +133,11 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
+_LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import tg_crypto
+
 
 # ── log levels (docs/LOGS-PLAN.md §1) ────────────────────────────────────────────────────────────────────────────────
 # One level for the whole fleet, chosen in Settings → Logs. Every line carries a syslog priority: under journald the
@@ -5223,6 +5228,11 @@ def user_set(roster, uid, fields, now):
     for k in ("limits", "volume"):
         v = fields.get(k, u.get(k))
         if v:
+            roster["users"][uid][k] = v
+    # Telegram bot ownership / device limit: carried so admin edits never drop bot linkage.
+    for k in ("tg_id", "tg_max_devices"):
+        v = fields.get(k, u.get(k))
+        if v is not None and v != "":
             roster["users"][uid][k] = v
     return roster["users"][uid]
 
@@ -22792,6 +22802,9 @@ PANEL_SETTINGS_DEFAULTS = {
                       # which UI languages the public page offers + the default. One enabled ⇒ the
                       # subscription page hides its selector and just loads that language.
                       "languages": {"enabled": ["en"], "default": "en"}},
+    "telegram": {"enabled": False, "bot_token": "", "admin_ids": [], "payment_provider_token": "",
+                 "allow_manual_pay": True, "manual_pay_text": "", "support_text": "",
+                 "tariffs": [], "promo_codes": [], "internal_secret": ""},
     # ── Access & TLS: how the panel and swg-sub are reached, and the ONE cert config both derive from ──
     # panel/sub each: public url (+ optional base path), the bind IP, and the port. tls is shared — the
     # same acme.sh method + creds issue BOTH certs (never one cert for both: swg-sub must not hold the
@@ -22817,7 +22830,7 @@ def load_panel_settings(path):
     """panel-settings.json merged over the defaults (one level deep for the sub-dicts)."""
     saved = load_settings_critical(path) or {}   # backup-recovering load (a clobbered/corrupt primary → newest good backup)
     out = {**PANEL_SETTINGS_DEFAULTS, **saved}
-    for k in ("interface_defaults", "mirrors", "advanced", "reserved", "geo_update", "turn_update", "api", "subscriptions"):
+    for k in ("interface_defaults", "mirrors", "advanced", "reserved", "geo_update", "turn_update", "api", "subscriptions", "telegram"):
         out[k] = {**PANEL_SETTINGS_DEFAULTS[k], **(saved.get(k) or {})}
     # access has nested sub-dicts (panel/sub/tls) → merge each so a partial saved block keeps the defaults
     sa = saved.get("access") if isinstance(saved.get("access"), dict) else {}
@@ -30749,6 +30762,7 @@ def api(method, path, qs, body, deps):
             "configs_plaintext": count_plaintext_configs(config_dir),   # LEGACY plaintext files still on disk → drives the migration prompt
             "versions": VERSIONS,
             "panel_settings": {**_vk_poll_view(panel_settings), "api": _api_public_view(deps), "access": _access_public_view(deps),
+                               "telegram": _tg_public_view(panel_settings),
                                "mesh_effective": mesh_mode_effective(deps, nodes),   # the mode in force (auto resolved here, never in the browser)
                                "mesh_auto_max": MESH_AUTO_FULL_MAX,
                                "time_zone_now": tz_view(),   # the zone days are counted in NOW (a stored one can be lost)
@@ -32374,6 +32388,86 @@ def api(method, path, qs, body, deps):
         if gone:
             ev_append(roster_path, "panel", "integrations", "Revoked API token", gone.get("label", tid))
         return 200, {"ok": True, "data": {"id": tid}}
+
+    if method == "POST" and path == "/api/integrations/telegram":
+        cur = dict(deps.get("panel_settings") or {})
+        prev = dict(cur.get("telegram") or PANEL_SETTINGS_DEFAULTS["telegram"])
+        tg = dict(prev)
+        if "enabled" in body:
+            tg["enabled"] = bool(body["enabled"])
+        for k in ("bot_token", "payment_provider_token"):
+            if k in body and isinstance(body[k], str) and body[k] != "__KEEP__":
+                tg[k] = body[k].strip()
+        if "allow_manual_pay" in body:
+            tg["allow_manual_pay"] = bool(body["allow_manual_pay"])
+        for k in ("manual_pay_text", "support_text"):
+            if k in body and isinstance(body[k], str):
+                tg[k] = body[k].strip()[:2000]
+        if "admin_ids" in body:
+            raw_ids = body["admin_ids"]
+            if isinstance(raw_ids, str):
+                raw_ids = [x.strip() for x in raw_ids.replace(";", ",").split(",") if x.strip()]
+            ids = []
+            for x in (raw_ids if isinstance(raw_ids, list) else []):
+                try:
+                    v = int(x)
+                    if v != 0 and v not in ids:
+                        ids.append(v)
+                except (TypeError, ValueError):
+                    pass
+            tg["admin_ids"] = ids
+        if "tariffs" in body and isinstance(body["tariffs"], list):
+            clean_tariffs = []
+            for t in body["tariffs"][:50]:
+                if not isinstance(t, dict):
+                    continue
+                tid = str(t.get("id") or "").strip()[:32] or gen_id()
+                name = str(t.get("name") or "").strip()[:80]
+                if not name:
+                    continue
+                t_targets = []
+                for tgt in (t.get("targets") or []):
+                    if isinstance(tgt, dict) and tgt.get("node") and tgt.get("iface"):
+                        t_targets.append({"node": str(tgt["node"]), "iface": str(tgt["iface"])})
+                clean_tariffs.append({
+                    "id": tid,
+                    "name": name,
+                    "description": str(t.get("description") or "").strip()[:300],
+                    "days": max(1, min(3650, int(t.get("days") or 30))),
+                    "price_stars": max(0, int(t.get("price_stars") or 0)),
+                    "price_fiat": max(0, int(t.get("price_fiat") or 0)),
+                    "currency": (str(t.get("currency") or "RUB").strip().upper()[:8] or "RUB"),
+                    "max_devices": max(1, min(100, int(t.get("max_devices") or 3))),
+                    "volume_gb": max(0, int(t.get("volume_gb") or 0)),
+                    "speed_mbps": max(0, int(t.get("speed_mbps") or 0)),
+                    "targets": t_targets,
+                })
+            tg["tariffs"] = clean_tariffs
+        if "promo_codes" in body and isinstance(body["promo_codes"], list):
+            clean_promos = []
+            for pc in body["promo_codes"][:200]:
+                if not isinstance(pc, dict):
+                    continue
+                code = str(pc.get("code") or "").strip().upper()[:40]
+                if not code:
+                    continue
+                clean_promos.append({
+                    "code": code,
+                    "days": max(1, min(3650, int(pc.get("days") or 30))),
+                    "tariff_id": str(pc.get("tariff_id") or "").strip()[:32],
+                    "max_uses": max(1, int(pc.get("max_uses") or 1)),
+                    "uses": max(0, int(pc.get("uses") or 0)),
+                    "used_by": list(pc.get("used_by") or []) if isinstance(pc.get("used_by"), list) else [],
+                })
+            tg["promo_codes"] = clean_promos
+        if not tg.get("internal_secret"):
+            tg["internal_secret"] = secrets.token_hex(24)
+        cur["telegram"] = tg
+        _save_api(cur)
+        _tg_write_secret_file(deps, tg["internal_secret"])
+        ev_append(roster_path, "panel", "integrations", "Updated Telegram bot settings",
+                  "enabled" if tg.get("enabled") else "disabled")
+        return 200, {"ok": True, "data": _tg_public_view(cur)}
 
     if method == "POST" and path == "/api/integrations/app-code":    # a one-time code that pairs the CSQTT app
         # The SERVER builds the string: it knows its certificate and the address nodes dial; a browser on a tunnel or on
@@ -38679,6 +38773,401 @@ def _api_public_view(deps):
             **({"apps": _app_public_view(a)} if a.get("apps") else {})}   # the paired CSQTT apps: a key only when there is one
 
 
+# ───────────────────────── Telegram Bot (swg-tg) + Mini App Auth ─────────────────────────
+
+def _tg_settings(deps):
+    ps = deps.get("panel_settings") or {}
+    base = dict(PANEL_SETTINGS_DEFAULTS["telegram"])
+    raw = ps.get("telegram")
+    if isinstance(raw, dict):
+        base.update(raw)
+    return base
+
+
+def _tg_public_view(ps):
+    raw = (ps or {}).get("telegram") or {}
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "bot_token_set": bool(raw.get("bot_token")),
+        "provider_token_set": bool(raw.get("payment_provider_token")),
+        "admin_ids": list(raw.get("admin_ids") or []),
+        "allow_manual_pay": raw.get("allow_manual_pay", True) is not False,
+        "manual_pay_text": raw.get("manual_pay_text") or "",
+        "support_text": raw.get("support_text") or "",
+        "tariffs": list(raw.get("tariffs") or []),
+        "promo_codes": [{"code": p.get("code"), "days": p.get("days"), "tariff_id": p.get("tariff_id") or "",
+                         "max_uses": p.get("max_uses", 1), "uses": p.get("uses", 0)}
+                        for p in (raw.get("promo_codes") or []) if isinstance(p, dict)],
+    }
+
+
+def _tg_secret_path(deps):
+    return os.path.join(_sub_dir(deps), "tg_secret")
+
+
+def _tg_write_secret_file(deps, secret):
+    if not secret:
+        return
+    try:
+        os.makedirs(_sub_dir(deps), exist_ok=True)
+        atomic_write(_tg_secret_path(deps), secret + "\n", mode=0o600)
+    except OSError:
+        pass
+
+
+def _tg_ensure_secret(deps):
+    tg = _tg_settings(deps)
+    sec = tg.get("internal_secret") or ""
+    if not sec:
+        sec = secrets.token_hex(24)
+        cur = dict(deps.get("panel_settings") or {})
+        t = dict(cur.get("telegram") or PANEL_SETTINGS_DEFAULTS["telegram"])
+        t["internal_secret"] = sec
+        cur["telegram"] = t
+        deps["panel_settings"] = cur
+        if deps.get("panel_settings_path"):
+            save_critical(deps["panel_settings_path"], json.dumps(cur, indent=2) + "\n")
+    _tg_write_secret_file(deps, sec)
+    return sec
+
+
+def _tg_secret_ok(deps, hdr_secret):
+    if not hdr_secret:
+        return False
+    env_sec = os.environ.get("SWG_TG_SECRET", "")
+    if env_sec and hmac.compare_digest(hdr_secret, env_sec):
+        return True
+    sec = (_tg_settings(deps).get("internal_secret") or "")
+    if not sec:
+        try:
+            with open(_tg_secret_path(deps), "r", encoding="utf-8") as f:
+                sec = f.read().strip()
+        except OSError:
+            sec = ""
+    return bool(sec) and hmac.compare_digest(hdr_secret, sec)
+
+
+def _tg_sub_base_url(deps):
+    ps = deps.get("panel_settings") or {}
+    sub_url = ((ps.get("subscriptions") or {}).get("base_url") or "").strip().rstrip("/")
+    if not sub_url:
+        sub_url = (((ps.get("access") or {}).get("sub") or {}).get("url") or "").strip().rstrip("/")
+    return sub_url
+
+
+def _tg_find_user(roster, tg_id):
+    want = int(tg_id)
+    for uid, u in (roster.get("users") or {}).items():
+        if isinstance(u, dict) and u.get("tg_id") == want:
+            return uid, u
+    return None, None
+
+
+def _tg_pick_free_ip(deps, roster, nodes, nid, iface):
+    snap = (deps.get("node_snaps") or {}).get(nid) or {}
+    desc = node_describe(snap).get("data", {}).get("interfaces", {}).get(iface) or {}
+    subnet = desc.get("subnet") or ""
+    if not subnet:
+        return None
+    try:
+        net = ipaddress.ip_network(subnet, strict=False)
+    except ValueError:
+        return None
+    used = set(desc.get("used_ips") or [])
+    addr = (desc.get("address") or "").split("/")[0]
+    if addr:
+        used.add(addr)
+    for p in (roster.get("peers") or {}).values():
+        if not isinstance(p, dict):
+            continue
+        for t in (p.get("targets") or []):
+            if isinstance(t, dict) and t.get("node") == nid and t.get("iface") == iface and t.get("ip"):
+                used.add(str(t["ip"]).split("/")[0])
+    for host in net.hosts():
+        s = str(host)
+        if s not in used:
+            return s
+    return None
+
+
+def _tg_seal_peer_blob(deps, uid, pid, unlock_key, priv_b64, psk):
+    blobs = load_sub_blobs(deps, uid)
+    pt = json.dumps({"k": priv_b64 or "", "p": psk or ""}).encode("utf-8")
+    blobs[pid] = {"sec": tg_crypto.aes_gcm_encrypt(unlock_key, pt), "at": int(time.time())}
+    save_sub_blobs(deps, uid, blobs)
+
+
+def _tg_available_targets(deps, nodes):
+    snaps = deps.get("node_snaps") or {}
+    out = []
+    for nid, n in sorted(nodes.items()):
+        if not isinstance(n, dict):
+            continue
+        snap = snaps.get(nid) or {}
+        ifaces = []
+        for ifn, blk in sorted((snap.get("interfaces") or {}).items()):
+            if is_system_iface(deps, nodes, nid, ifn):
+                continue
+            meta = (blk or {}).get("meta") or {}
+            kind = meta.get("tool") or ("awg" if meta.get("awg_params") else "wg")
+            ifaces.append({"iface": ifn, "type": kind, "subnet": meta.get("subnet") or ""})
+        for ifn in sorted((n.get("wdtt") or {}).keys()):
+            if not is_system_iface(deps, nodes, nid, ifn):
+                ifaces.append({"iface": ifn, "type": "wdtt", "subnet": ""})
+        for ifn in sorted((n.get("csqtt") or {}).keys()):
+            if not is_system_iface(deps, nodes, nid, ifn):
+                ifaces.append({"iface": ifn, "type": "csqtt", "subnet": ""})
+        if ifaces:
+            out.append({"node": nid, "name": n.get("name") or nid, "interfaces": ifaces})
+    return out
+
+
+def _tg_create_peer_for_user(deps, uid, unlock_key, target, title):
+    nid, iface = target["node"], target["iface"]
+    nodes = nodes_load(deps["nodes_path"])
+    snaps = deps.get("node_snaps") or {}
+    roster = roster_load(deps["roster_path"])
+    kind = iface_kind(deps, nodes, snaps, nid, iface, target.get("type") or "")
+    keyless = is_keyless_kind(kind)
+    t_payload = {"node": nid, "iface": iface, "type": kind}
+    priv_b64, pub_b64, psk = "", "", ""
+    if not keyless:
+        ip = _tg_pick_free_ip(deps, roster, nodes, nid, iface)
+        if not ip:
+            return None, {"ok": False, "error": f"no free IP on {nid}/{iface}", "code": "no_ip"}
+        t_payload["ip"] = ip
+        priv_b64, pub_b64 = tg_crypto.gen_x25519_keypair()
+        psk = gen_psk()
+    body = {"user_id": uid, "title": title, "targets": [t_payload]}
+    if not keyless:
+        body["pubkey"] = pub_b64
+        body["psk"] = psk
+    code, res = api("POST", "/api/peers/create", {}, body, deps)
+    if code != 200 or not res.get("ok"):
+        return None, res
+    peer = res.get("data") or {}
+    pid = peer.get("id")
+    if pid and unlock_key:
+        _tg_seal_peer_blob(deps, uid, pid, unlock_key, priv_b64, psk)
+    return peer, None
+
+
+def tg_api_handle(method, path, qs, body, deps):
+    roster_path = deps["roster_path"]
+    nodes = nodes_load(deps["nodes_path"])
+    tg = _tg_settings(deps)
+    now_ts = int(deps.get("now", lambda: int(time.time()))())
+
+    if method == "GET" and path == "/api/tg/config":
+        return 200, {"ok": True, "data": {
+            "enabled": bool(tg.get("enabled")),
+            "bot_token": tg.get("bot_token") or "",
+            "payment_provider_token": tg.get("payment_provider_token") or "",
+            "admin_ids": list(tg.get("admin_ids") or []),
+            "allow_manual_pay": tg.get("allow_manual_pay", True) is not False,
+            "manual_pay_text": tg.get("manual_pay_text") or "",
+            "support_text": tg.get("support_text") or "",
+            "tariffs": list(tg.get("tariffs") or []),
+            "promo_codes": [{"code": p.get("code"), "days": p.get("days"), "tariff_id": p.get("tariff_id") or "",
+                             "max_uses": p.get("max_uses", 1), "uses": p.get("uses", 0)}
+                            for p in (tg.get("promo_codes") or []) if isinstance(p, dict)],
+            "sub_base_url": _tg_sub_base_url(deps),
+            "panel_url": _panel_public_url(deps),
+            "nodes": _tg_available_targets(deps, nodes),
+        }}
+
+    if method == "GET" and path == "/api/tg/user":
+        raw_id = (qs.get("tg_id") or [""])[0]
+        try:
+            tg_id = int(raw_id)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "tg_id is required", "code": "bad_request"}
+        roster = roster_load(roster_path)
+        uid, u = _tg_find_user(roster, tg_id)
+        if not uid:
+            return 404, {"ok": False, "error": "user not found", "code": "not_found"}
+        peers = []
+        for pid, p in (roster.get("peers") or {}).items():
+            if isinstance(p, dict) and p.get("user_id") == uid:
+                peers.append({"id": pid, "title": p.get("title") or pid, "targets": p.get("targets") or []})
+        sub_users = load_sub_users(deps)
+        return 200, {"ok": True, "data": {
+            "user_id": uid,
+            "name": u.get("name") or "",
+            "expiry": int(u.get("expiry") or 0),
+            "disabled": bool(u.get("disabled")),
+            "max_devices": int(u.get("tg_max_devices") or 3),
+            "volume": u.get("volume") or {},
+            "limits": u.get("limits") or {},
+            "sub_enabled": bool((sub_users.get(uid) or {}).get("enabled")),
+            "peers": peers,
+        }}
+
+    if method == "POST" and path == "/api/tg/provision":
+        try:
+            tg_id = int(body.get("tg_id"))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "tg_id is required", "code": "bad_request"}
+        tariff_id = str(body.get("tariff_id") or "").strip()
+        tariff = next((t for t in (tg.get("tariffs") or []) if t.get("id") == tariff_id), None)
+        days = int(body.get("days") or (tariff.get("days") if tariff else 30) or 30)
+        max_devices = int(body.get("max_devices") or (tariff.get("max_devices") if tariff else 3) or 3)
+        volume_gb = int(body.get("volume_gb") or (tariff.get("volume_gb") if tariff else 0) or 0)
+        speed_mbps = int(body.get("speed_mbps") or (tariff.get("speed_mbps") if tariff else 0) or 0)
+        targets = body.get("targets") or (tariff.get("targets") if tariff else []) or []
+
+        roster = roster_load(roster_path)
+        uid, u = _tg_find_user(roster, tg_id)
+        tg_username = str(body.get("tg_username") or "").strip()
+        tg_name = str(body.get("tg_name") or "").strip()
+        display_name = (f"@{tg_username}" if tg_username else tg_name) or f"tg_{tg_id}"
+
+        if not uid:
+            code, res = api("POST", "/api/users/create", {}, {"name": display_name, "tag": "telegram"}, deps)
+            if code != 200 or not res.get("ok"):
+                return code, res
+            uid = res["data"]["id"]
+            roster = roster_load(roster_path)
+            u = roster["users"][uid]
+
+        cur_exp = int(u.get("expiry") or 0)
+        new_exp = max(now_ts, cur_exp) + days * 86400
+        upd = {"tg_id": tg_id, "tg_max_devices": max(int(u.get("tg_max_devices") or 0), max_devices), "expiry": new_exp}
+        if volume_gb > 0:
+            upd["volume"] = {"bytes": volume_gb * (1024 ** 3), "period": "month"}
+        if speed_mbps > 0:
+            bps = speed_mbps * 125000
+            upd["limits"] = {"down_bps": bps, "up_bps": bps}
+        user_set(roster, uid, upd, now_ts)
+        roster_save(roster_path, roster)
+
+        # Ensure subscription token + unlock key
+        sub_users = load_sub_users(deps)
+        unlock_b64 = str(body.get("unlock_key_b64url") or "").strip()
+        token = str(body.get("token") or "").strip()
+        if not unlock_b64 or not token or uid not in sub_users:
+            token = secrets.token_urlsafe(18)
+            unlock_raw = os.urandom(32)
+            unlock_b64 = base64.urlsafe_b64encode(unlock_raw).decode("ascii").rstrip("=")
+            tsha = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            sub_users[uid] = {"token_sha": tsha, "enabled": True}
+            save_sub_users(deps, sub_users)
+        else:
+            pad = "=" * (-len(unlock_b64) % 4)
+            unlock_raw = base64.urlsafe_b64decode(unlock_b64 + pad)
+            if not sub_users[uid].get("enabled"):
+                sub_users[uid]["enabled"] = True
+                save_sub_users(deps, sub_users)
+
+        # Provision default peers if user currently has none
+        roster = roster_load(roster_path)
+        existing_peers = [p for p in (roster.get("peers") or {}).values() if isinstance(p, dict) and p.get("user_id") == uid]
+        created_peers = []
+        if not existing_peers and targets:
+            for idx, tgt in enumerate(targets[:max_devices]):
+                p, err = _tg_create_peer_for_user(deps, uid, unlock_raw, tgt, f"Server {idx + 1}")
+                if p:
+                    created_peers.append(p)
+        sub_base = _tg_sub_base_url(deps)
+        sub_url = f"{sub_base}/{token}#{unlock_b64}" if sub_base else f"/{token}#{unlock_b64}"
+        return 200, {"ok": True, "data": {
+            "user_id": uid,
+            "expiry": new_exp,
+            "max_devices": upd["tg_max_devices"],
+            "token": token,
+            "unlock_key_b64url": unlock_b64,
+            "sub_url": sub_url,
+            "created_peers": [{"id": p.get("id"), "title": p.get("title")} for p in created_peers],
+        }}
+
+    if method == "POST" and path == "/api/tg/device/add":
+        try:
+            tg_id = int(body.get("tg_id"))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "tg_id is required", "code": "bad_request"}
+        node_id = str(body.get("node") or "").strip()
+        iface = str(body.get("iface") or "").strip()
+        unlock_b64 = str(body.get("unlock_key_b64url") or "").strip()
+        if not (node_id and iface and unlock_b64):
+            return 400, {"ok": False, "error": "node, iface and unlock_key_b64url are required", "code": "bad_request"}
+        roster = roster_load(roster_path)
+        uid, u = _tg_find_user(roster, tg_id)
+        if not uid:
+            return 404, {"ok": False, "error": "user not found", "code": "not_found"}
+        exp = int(u.get("expiry") or 0)
+        if exp and exp < now_ts:
+            return 403, {"ok": False, "error": "subscription expired", "code": "expired"}
+        max_dev = int(u.get("tg_max_devices") or 3)
+        cur_peers = [p for p in (roster.get("peers") or {}).values() if isinstance(p, dict) and p.get("user_id") == uid]
+        if len(cur_peers) >= max_dev:
+            return 409, {"ok": False, "error": f"device limit reached ({max_dev})", "code": "limit_reached"}
+        pad = "=" * (-len(unlock_b64) % 4)
+        unlock_raw = base64.urlsafe_b64decode(unlock_b64 + pad)
+        title = str(body.get("title") or f"{node_id} ({iface})").strip()[:60]
+        p, err = _tg_create_peer_for_user(deps, uid, unlock_raw, {"node": node_id, "iface": iface}, title)
+        if err:
+            return 400, err
+        return 200, {"ok": True, "data": {"id": p.get("id"), "title": p.get("title"), "targets": p.get("targets") or []}}
+
+    if method == "POST" and path == "/api/tg/device/delete":
+        try:
+            tg_id = int(body.get("tg_id"))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "tg_id is required", "code": "bad_request"}
+        pid = str(body.get("peer_id") or "").strip()
+        roster = roster_load(roster_path)
+        uid, _u = _tg_find_user(roster, tg_id)
+        p = (roster.get("peers") or {}).get(pid)
+        if not uid or not p or p.get("user_id") != uid:
+            return 404, {"ok": False, "error": "device not found", "code": "not_found"}
+        code, res = api("POST", "/api/peers/delete", {}, {"id": pid}, deps)
+        if code == 200:
+            blobs = load_sub_blobs(deps, uid)
+            if pid in blobs:
+                del blobs[pid]
+                save_sub_blobs(deps, uid, blobs)
+        return code, res
+
+    if method == "POST" and path == "/api/tg/promo/redeem":
+        try:
+            tg_id = int(body.get("tg_id"))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "tg_id is required", "code": "bad_request"}
+        code_str = str(body.get("code") or "").strip().upper()
+        if not code_str:
+            return 400, {"ok": False, "error": "code is required", "code": "bad_request"}
+        cur = dict(deps.get("panel_settings") or {})
+        tg_cfg = dict(cur.get("telegram") or PANEL_SETTINGS_DEFAULTS["telegram"])
+        promos = list(tg_cfg.get("promo_codes") or [])
+        hit = next((p for p in promos if isinstance(p, dict) and (p.get("code") or "").upper() == code_str), None)
+        if not hit:
+            return 404, {"ok": False, "error": "invalid promo code", "code": "not_found"}
+        used_by = list(hit.get("used_by") or [])
+        if tg_id in used_by:
+            return 409, {"ok": False, "error": "promo code already used", "code": "already_used"}
+        if int(hit.get("uses") or 0) >= int(hit.get("max_uses") or 1):
+            return 409, {"ok": False, "error": "promo code exhausted", "code": "exhausted"}
+        hit["uses"] = int(hit.get("uses") or 0) + 1
+        used_by.append(tg_id)
+        hit["used_by"] = used_by
+        tg_cfg["promo_codes"] = promos
+        cur["telegram"] = tg_cfg
+        deps["panel_settings"] = cur
+        if deps.get("panel_settings_path"):
+            save_critical(deps["panel_settings_path"], json.dumps(cur, indent=2) + "\n")
+        return tg_api_handle("POST", "/api/tg/provision", {}, {
+            "tg_id": tg_id,
+            "tg_username": body.get("tg_username") or "",
+            "tg_name": body.get("tg_name") or "",
+            "tariff_id": hit.get("tariff_id") or "",
+            "days": int(hit.get("days") or 30),
+            "token": body.get("token") or "",
+            "unlock_key_b64url": body.get("unlock_key_b64url") or "",
+        }, deps)
+
+    return 404, {"ok": False, "error": "unknown tg route", "code": "not_found"}
+
+
 # ───────────────────────── the CSQTT app's API (1.8.12 item 27) ─────────────────────────
 # The phone app installs a master or a node over SSH and then needs five things of its panel: to find the node it
 # installed, to add a node's record, to create a csqtt server there, a device for the phone itself, and (card calls) that
@@ -42901,6 +43390,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._ext_api(path, u)  # external integration API — its OWN token/session auth (read-only)
         if path.startswith(APP_API_PREFIX):
             return self._app_api("GET", path, u)   # the CSQTT app's routes — its OWN token, no session (app_api)
+        if path.startswith("/api/tg/"):
+            if not _tg_secret_ok(self.deps, self.headers.get("X-SWG-TG-Secret") or ""):
+                return self._send(401, {"ok": False, "error": "unauthorized", "code": "unauthorized"})
+            code, obj = tg_api_handle("GET", path, parse_qs(u.query), {}, self.deps)
+            return self._send(code, obj)
         if not self._require_auth():       # everything else (data) needs a session
             return
         if path.startswith("/wgstats/"):
@@ -42960,6 +43454,42 @@ class Handler(BaseHTTPRequestHandler):
             return self._app_api("POST", path, u)   # the CSQTT app's routes — its OWN token (or a one-time code), no session
         if path == "/api/login":
             return self._login()
+        if path == "/api/auth/telegram":
+            length = self._body_len()
+            if length is None:
+                return
+            try:
+                bodyobj = json.loads(self.rfile.read(length) or b"{}") if length else {}
+            except (json.JSONDecodeError, ValueError):
+                return self._send(400, {"ok": False, "error": "invalid JSON body", "code": "bad_request"})
+            tg = _tg_settings(self.deps)
+            if not (tg.get("enabled") and tg.get("bot_token")):
+                return self._send(403, {"ok": False, "error": "telegram auth disabled", "code": "forbidden"})
+            tg_user = tg_crypto.verify_tg_init_data(str(bodyobj.get("initData") or ""), tg["bot_token"])
+            if not tg_user or int(tg_user.get("id") or 0) not in [int(x) for x in (tg.get("admin_ids") or [])]:
+                return self._send(403, {"ok": False, "error": "forbidden", "code": "forbidden"})
+            creds = self.deps.get("auth")
+            if creds:
+                tok = make_session(creds[0], self.deps.get("session_secret"))
+                return self._send_with_cookie(200, {"ok": True, "user": tg_user}, self._session_cookie(tok, SESSION_TTL))
+            return self._send(200, {"ok": True, "user": tg_user})
+        if path.startswith("/api/tg/"):
+            if not _tg_secret_ok(self.deps, self.headers.get("X-SWG-TG-Secret") or ""):
+                return self._send(401, {"ok": False, "error": "unauthorized", "code": "unauthorized"})
+            length = self._body_len()
+            if length is None:
+                return
+            try:
+                bodyobj = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                if not isinstance(bodyobj, dict):
+                    raise ValueError
+            except (json.JSONDecodeError, ValueError):
+                return self._send(400, {"ok": False, "error": "invalid JSON body", "code": "bad_request"})
+            with _api_lock:
+                code, obj = tg_api_handle("POST", path, {}, bodyobj, self.deps)
+            if 200 <= code < 300:
+                _invalidate_state_cache()
+            return self._send(code, obj)
         if path == "/api/logout":
             return self._logout()
         if path in ("/api/access/confirm", "/api/access/console-confirm"):
@@ -44733,6 +45263,7 @@ def main():
                     "twofa_path": os.path.join(os.path.dirname(fleet.get("roster_path", "/var/lib/swg-panel/users.json")) or ".", "2fa.json"),
                     "sub_dir": os.path.join(os.path.dirname(fleet.get("roster_path", "/var/lib/swg-panel/users.json")) or ".", "subs"),
                     "now": lambda: int(time.time())}
+    _tg_ensure_secret(Handler.deps)
     panel_log_apply(Handler.deps["panel_settings"])   # this process's own lines follow the fleet's level from here on
     if PANEL_LOG_FILE["path"]:                        # docker: Debug's end back to Off removes the file (panel_log_follow)
         threading.Thread(target=_panel_log_follow_loop, name="log-follow", daemon=True).start()

@@ -760,6 +760,149 @@ export function IntegrationsSettings() {
   </div>`;
 }
 
+export function TelegramSettings() {
+  const tg0 = () => ((Store.panelSettings || {}).telegram) || {};
+  const [enabled, setEnabled] = useState(!!tg0().enabled);
+  const [botToken, setBotToken] = useState("");
+  const [provToken, setProvToken] = useState("");
+  const [adminIds, setAdminIds] = useState((tg0().admin_ids || []).join(", "));
+  const [allowManual, setAllowManual] = useState(tg0().allow_manual_pay !== false);
+  const [manualText, setManualText] = useState(tg0().manual_pay_text || "");
+  const [supportText, setSupportText] = useState(tg0().support_text || "");
+  const [tariffs, setTariffs] = useState(tg0().tariffs || []);
+  const [promos, setPromos] = useState(tg0().promo_codes || []);
+  const [saving, setSaving] = useState(false);
+
+  // New tariff draft
+  const [tName, setTName] = useState("");
+  const [tDays, setTDays] = useState("30");
+  const [tStars, setTStars] = useState("100");
+  const [tFiat, setTFiat] = useState("0");
+  const [tDev, setTDev] = useState("3");
+  const [tVol, setTVol] = useState("0");
+  const [tTarget, setTTarget] = useState("");
+
+  // New promo draft
+  const [pCode, setPCode] = useState("");
+  const [pDays, setPDays] = useState("7");
+  const [pUses, setPUses] = useState("10");
+
+  const targetOpts = [];
+  for (const n of (Store.nodes || [])) {
+    for (const ifn of Object.keys(n.interfaces || {})) {
+      targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn}` });
+    }
+    for (const ifn of Object.keys(n.wdtt || {})) targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn} (WDTT)` });
+    for (const ifn of Object.keys(n.csqtt || {})) targetOpts.push({ value: `${n.id}|${ifn}`, label: `${n.name || n.id} · ${ifn} (CSQTT)` });
+  }
+
+  const addTariff = () => {
+    if (!tName.trim()) return;
+    const parts = (tTarget || (targetOpts[0] && targetOpts[0].value) || "").split("|");
+    const tgts = parts.length === 2 && parts[0] && parts[1] ? [{ node: parts[0], iface: parts[1] }] : [];
+    setTariffs([...tariffs, {
+      id: "t_" + Date.now().toString(36),
+      name: tName.trim(),
+      days: parseInt(tDays, 10) || 30,
+      price_stars: parseInt(tStars, 10) || 0,
+      price_fiat: parseInt(tFiat, 10) || 0,
+      currency: "RUB",
+      max_devices: parseInt(tDev, 10) || 3,
+      volume_gb: parseInt(tVol, 10) || 0,
+      targets: tgts,
+    }]);
+    setTName("");
+  };
+
+  const addPromo = () => {
+    const c = pCode.trim().toUpperCase();
+    if (!c) return;
+    setPromos([...promos, { code: c, days: parseInt(pDays, 10) || 7, max_uses: parseInt(pUses, 10) || 1, uses: 0 }]);
+    setPCode("");
+  };
+
+  const save = async () => {
+    setSaving(true);
+    const body = {
+      enabled,
+      bot_token: botToken.trim() || "__KEEP__",
+      payment_provider_token: provToken.trim() || "__KEEP__",
+      admin_ids: adminIds,
+      allow_manual_pay: allowManual,
+      manual_pay_text: manualText,
+      support_text: supportText,
+      tariffs,
+      promo_codes: promos,
+    };
+    const r = await api.telegramSave(body);
+    setSaving(false);
+    if (!r || !r.ok) return toast(srvText(r) || T("Failed"), "err");
+    Store.panelSettings = { ...(Store.panelSettings || {}), telegram: r.data };
+    bus.emit();
+    setBotToken(""); setProvToken("");
+    toast(T("Saved"), "ok");
+  };
+
+  const c = tg0();
+  return html`<div class="card" style="margin-top:14px">
+    <div class="seclabel turnhead" style="margin-top:0">${T("Telegram Bot")}<span class="grow"></span>
+      <${Switch} on=${enabled} title=${T("Enable Telegram bot (swg-tg)")} onChange=${setEnabled}/></div>
+    <p class="hint" style="margin:0 0 12px">${T("Run swg-tg for client subscriptions, Telegram Stars / card payments, and hidden admin Mini App access.")}</p>
+
+    <div class="grid2" style="gap:10px">
+      <div class="field"><label>${T("Bot Token")} ${c.bot_token_set ? html`<span class="faint">(${T("set")})</span>` : null}</label>
+        <input type="password" value=${botToken} onInput=${e => setBotToken(e.target.value)} placeholder=${c.bot_token_set ? "•••••••• (unchanged)" : "123456:ABC-..."} autocomplete="off"/></div>
+      <div class="field"><label>${T("Admin Telegram IDs")}</label>
+        <input value=${adminIds} onInput=${e => setAdminIds(e.target.value)} placeholder="123456789, 987654321"/></div>
+      <div class="field"><label>${T("Payment Provider Token (optional)")} ${c.provider_token_set ? html`<span class="faint">(${T("set")})</span>` : null}</label>
+        <input type="password" value=${provToken} onInput=${e => setProvToken(e.target.value)} placeholder=${c.provider_token_set ? "•••••••• (unchanged)" : T("Blank = Telegram Stars only")} autocomplete="off"/></div>
+      <div class="field" style="display:flex;align-items:center;gap:10px;padding-top:20px">
+        <${Switch} on=${allowManual} onChange=${setAllowManual}/>
+        <span>${T("Allow manual payment requests (admin approval in bot)")}</span></div>
+    </div>
+
+    <div class="grid2" style="gap:10px;margin-top:8px">
+      <div class="field"><label>${T("Manual payment instructions")}</label>
+        <input value=${manualText} onInput=${e => setManualText(e.target.value)} placeholder=${T("Payment details or instructions sent to client")}/></div>
+      <div class="field"><label>${T("Support message")}</label>
+        <input value=${supportText} onInput=${e => setSupportText(e.target.value)} placeholder="@your_support"/></div>
+    </div>
+
+    <div class="seclabel">${T("Tariffs")}</div>
+    ${tariffs.length ? html`<div class="toklist" style="margin-bottom:8px">${tariffs.map((t, idx) => html`<div class="tokrow" key=${t.id || idx}>
+      <div class="tokrow-main"><span class="tokrow-label">${t.name}</span>
+        <span class="tokrow-meta">${t.days}d · ⭐${t.price_stars || 0} · ${t.price_fiat || 0} ${t.currency || "RUB"} · ${t.max_devices || 3} dev${t.volume_gb ? ` · ${t.volume_gb} GB` : ""}</span></div>
+      <button class="btn btn-mini btn-danger" onClick=${() => setTariffs(tariffs.filter((_, i) => i !== idx))}><${Ic} i="trash"/></button></div>`)}</div>` : null}
+    <div class="tok-add" style="flex-wrap:wrap;gap:6px">
+      <input style="flex:1;min-width:110px" value=${tName} onInput=${e => setTName(e.target.value)} placeholder=${T("Name (e.g. Month)")}/>
+      <input style="width:65px" type="number" value=${tDays} onInput=${e => setTDays(e.target.value)} title=${T("Days")} placeholder="30d"/>
+      <input style="width:75px" type="number" value=${tStars} onInput=${e => setTStars(e.target.value)} title=${T("Stars")} placeholder="Stars"/>
+      <input style="width:75px" type="number" value=${tFiat} onInput=${e => setTFiat(e.target.value)} title=${T("Fiat price")} placeholder="RUB"/>
+      <input style="width:65px" type="number" value=${tDev} onInput=${e => setTDev(e.target.value)} title=${T("Max devices")} placeholder="Dev"/>
+      <input style="width:65px" type="number" value=${tVol} onInput=${e => setTVol(e.target.value)} title=${T("Volume GB (0 = unlimited)")} placeholder="GB"/>
+      ${targetOpts.length ? html`<select style="max-width:180px" value=${tTarget || targetOpts[0].value} onChange=${e => setTTarget(e.target.value)}>
+        ${targetOpts.map(o => html`<option value=${o.value}>${o.label}</option>`)}</select>` : null}
+      <button class="btn btn-mini" onClick=${addTariff}><${Ic} i="plus"/> ${T("Add")}</button>
+    </div>
+
+    <div class="seclabel">${T("Promo codes")}</div>
+    ${promos.length ? html`<div class="toklist" style="margin-bottom:8px">${promos.map((p, idx) => html`<div class="tokrow" key=${p.code + idx}>
+      <div class="tokrow-main"><span class="tokrow-label"><code>${p.code}</code></span>
+        <span class="tokrow-meta">${p.days}d · ${p.uses || 0}/${p.max_uses || 1}</span></div>
+      <button class="btn btn-mini btn-danger" onClick=${() => setPromos(promos.filter((_, i) => i !== idx))}><${Ic} i="trash"/></button></div>`)}</div>` : null}
+    <div class="tok-add" style="gap:6px">
+      <input style="flex:1" value=${pCode} onInput=${e => setPCode(e.target.value)} placeholder="PROMO2026"/>
+      <input style="width:70px" type="number" value=${pDays} onInput=${e => setPDays(e.target.value)} title=${T("Days")}/>
+      <input style="width:70px" type="number" value=${pUses} onInput=${e => setPUses(e.target.value)} title=${T("Max uses")}/>
+      <button class="btn btn-mini" onClick=${addPromo}><${Ic} i="plus"/> ${T("Add")}</button>
+    </div>
+
+    <div style="margin-top:14px;display:flex;justify-content:flex-end">
+      <button class="btn btn-primary" disabled=${saving} onClick=${save}>${saving ? T("Saving…") : T("Save Telegram settings")}</button>
+    </div>
+  </div>`;
+}
+
 // Cloudflare's proxy only connects back to origin HTTPS on this fixed port set (everything else is
 // unreachable behind the orange cloud). A bundled snapshot of CF's published IP ranges (v4 + v6) for the
 // copy-list — it changes rarely; the panel never fetches it live.
@@ -3439,7 +3582,7 @@ const sectionLabel = k => ({
           </div>
           <div class="georefresh"><span class="faint" style="font-size:11px">${T("Re-fetch every routed list from its provider now (updates the panel; nodes pull the changes on their schedule)")}</span><button class="btn btn-mini" disabled=${geoUpdating} onClick=${updateAllLists}><span class=${geoUpdating ? "tf-arrow" : ""}><${Ic} i="refresh"/></span> ${geoUpdating ? T("Updating…") : T("Update all lists now")}</button></div>
         </div>` : null}
-        ${section === "integrations" ? html`<${IntegrationsSettings}/>` : null}
+        ${section === "integrations" ? html`<${IntegrationsSettings}/><${TelegramSettings}/>` : null}
         ${section === "logs" ? html`<div class="card">
           <div class="seclabel" style="margin-top:0">${T("Logging")}</div>
           <p class="hint" style="margin:0 0 12px">${T("How much the panel and every node write to their logs. One level for the whole fleet.")}</p>

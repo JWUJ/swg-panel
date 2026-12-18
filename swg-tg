@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""
+swg-tg — standalone Telegram bot service for swg-panel (pure Python 3 stdlib).
+
+Communicates with swg-panel-server over its local/internal HTTP endpoint using
+X-SWG-TG-Secret, and with Telegram Bot API over HTTPS long-polling.
+
+Features:
+  - Client subscription storefront (tariffs, Telegram Stars XTR, provider_token,
+    manual payment approval by admins, promo codes).
+  - Automated user/peer provisioning and device/server management (/sub, /servers).
+  - Per-user WebView (Mini App) menu button: clients get their swg-sub URL after
+    payment; admins (admin_ids) get the hidden Admin Panel Mini App.
+"""
+
+import datetime
+import json
+import os
+import signal
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+PANEL_URL = os.environ.get("SWG_TG_PANEL_URL", "http://127.0.0.1:8088").rstrip("/")
+SECRET_FILE = os.environ.get("SWG_TG_SECRET_FILE", "/var/lib/swg-panel/subs/tg_secret")
+STATE_PATH = os.environ.get("SWG_TG_STATE", "/var/lib/swg-panel/tg-state.json")
+CONFIG_POLL_S = 15
+
+_STOP = False
+
+
+def _on_sig(_sig, _frame):
+    global _STOP
+    _STOP = True
+
+
+def _log(msg):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] swg-tg: {msg}", flush=True)
+
+
+def _atomic_write_json(path, data):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class BotState:
+    def __init__(self, path):
+        self.path = path
+        self.data = {"offset": 0, "users": {}, "orders": {}, "awaiting_promo": {}}
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    for k in ("offset", "users", "orders", "awaiting_promo"):
+                        if k in loaded:
+                            self.data[k] = loaded[k]
+            except Exception as e:
+                _log(f"failed to load state {path}: {e}")
+
+    def save(self):
+        if self.path:
+            _atomic_write_json(self.path, self.data)
+
+
+class PanelClient:
+    def __init__(self, base_url, secret_file):
+        self.base_url = base_url.rstrip("/")
+        self.secret_file = secret_file
+
+    def _secret(self):
+        env_sec = os.environ.get("SWG_TG_SECRET", "").strip()
+        if env_sec:
+            return env_sec
+        try:
+            with open(self.secret_file, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def request(self, method, path, body=None, timeout=15):
+        url = self.base_url + path
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"X-SWG-TG-Secret": self._secret()}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.loads(e.read().decode("utf-8") or "{}")
+            except Exception:
+                payload = {"ok": False, "error": str(e)}
+            return e.code, payload
+        except Exception as e:
+            return 503, {"ok": False, "error": str(e)}
+
+
+class TgApi:
+    def __init__(self, token, api_base="https://api.telegram.org"):
+        self.token = token
+        self.api_base = api_base.rstrip("/")
+
+    def call(self, method, params=None, timeout=35):
+        url = f"{self.api_base}/bot{self.token}/{method}"
+        data = json.dumps(params or {}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                res = json.loads(resp.read().decode("utf-8") or "{}")
+                return res.get("result") if res.get("ok") else None
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            _log(f"Telegram API {method} HTTP {e.code}: {body[:200]}")
+            return None
+        except Exception as e:
+            _log(f"Telegram API {method} error: {e}")
+            return None
+
+
+def _fmt_date(ts):
+    if not ts:
+        return "бессрочно"
+    return datetime.datetime.fromtimestamp(int(ts)).strftime("%d.%m.%Y %H:%M")
+
+
+def _web_app_btn(text, url):
+    if url and url.startswith("https://"):
+        return {"text": text, "web_app": {"url": url}}
+    if url and url.startswith("http"):
+        return {"text": text, "url": url}
+    return None
+
+
+class BotRunner:
+    def __init__(self, panel, tg, state, cfg):
+        self.panel = panel
+        self.tg = tg
+        self.state = state
+        self.cfg = cfg
+
+    def is_admin(self, tg_id):
+        return int(tg_id) in [int(x) for x in (self.cfg.get("admin_ids") or [])]
+
+    def _sync_menu_button(self, chat_id, tg_id):
+        if self.is_admin(tg_id):
+            purl = (self.cfg.get("panel_url") or "").strip()
+            if purl.startswith("https://"):
+                self.tg.call("setChatMenuButton", {
+                    "chat_id": chat_id,
+                    "menu_button": {"type": "web_app", "text": "🛠 Админка", "web_app": {"url": purl}},
+                })
+                return
+        u_rec = (self.state.data.get("users") or {}).get(str(tg_id)) or {}
+        sub_url = u_rec.get("sub_url") or ""
+        if sub_url.startswith("https://"):
+            self.tg.call("setChatMenuButton", {
+                "chat_id": chat_id,
+                "menu_button": {"type": "web_app", "text": "🚀 Подписка", "web_app": {"url": sub_url}},
+            })
+
+    def _send_start(self, chat_id, user):
+        tg_id = user["id"]
+        self._sync_menu_button(chat_id, tg_id)
+        rows = [
+            [{"text": "🛒 Купить подписку", "callback_data": "buy"}],
+            [{"text": "📱 Моя подписка / Серверы", "callback_data": "sub"}],
+            [{"text": "🎟 Промокод", "callback_data": "promo"},
+             {"text": "💬 Поддержка", "callback_data": "support"}],
+        ]
+        if self.is_admin(tg_id):
+            adm_btn = _web_app_btn("🛠 Открыть админ-панель", self.cfg.get("panel_url") or "")
+            if adm_btn:
+                rows.append([adm_btn])
+            else:
+                rows.append([{"text": "🛠 Админ-статус", "callback_data": "admin"}])
+        name = user.get("first_name") or user.get("username") or "пользователь"
+        self.tg.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"Привет, {name}! 👋\nВыберите действие в меню ниже:",
+            "reply_markup": {"inline_keyboard": rows},
+        })
+
+    def _send_tariffs(self, chat_id, message_id=None):
+        tariffs = self.cfg.get("tariffs") or []
+        if not tariffs:
+            text = "Тарифы пока не настроены. Обратитесь к администратору."
+            kb = [[{"text": "⬅️ Назад", "callback_data": "home"}]]
+        else:
+            text = "💳 Выберите тариф подписки:"
+            kb = []
+            for t in tariffs:
+                parts = [t.get("name", "Тариф"), f"{t.get('days', 30)} дн."]
+                if t.get("price_stars"):
+                    parts.append(f"⭐ {t['price_stars']}")
+                if t.get("price_fiat"):
+                    parts.append(f"{t['price_fiat']} {t.get('currency', 'RUB')}")
+                kb.append([{"text": " · ".join(parts), "callback_data": f"tariff:{t['id']}"}])
+            kb.append([{"text": "⬅️ Назад", "callback_data": "home"}])
+        self._send_or_edit(chat_id, message_id, text, kb)
+
+    def _send_tariff_detail(self, chat_id, message_id, tariff_id):
+        t = next((x for x in (self.cfg.get("tariffs") or []) if x.get("id") == tariff_id), None)
+        if not t:
+            return self._send_tariffs(chat_id, message_id)
+        lines = [
+            f"📦 *{t['name']}*",
+            t.get("description") or "",
+            f"⏳ Срок: {t.get('days', 30)} дн.",
+            f"📱 Устройств: до {t.get('max_devices', 3)}",
+        ]
+        if t.get("volume_gb"):
+            lines.append(f"📊 Трафик: {t['volume_gb']} ГБ/мес")
+        if t.get("speed_mbps"):
+            lines.append(f"⚡ Скорость: {t['speed_mbps']} Мбит/с")
+        kb = []
+        if t.get("price_stars", 0) > 0:
+            kb.append([{"text": f"⭐ Оплатить {t['price_stars']} Stars", "callback_data": f"pay_stars:{t['id']}"}])
+        if self.cfg.get("payment_provider_token") and t.get("price_fiat", 0) > 0:
+            kb.append([{"text": f"💳 Оплатить {t['price_fiat']} {t.get('currency', 'RUB')}", "callback_data": f"pay_fiat:{t['id']}"}])
+        if self.cfg.get("allow_manual_pay", True):
+            kb.append([{"text": "🧾 Оплата вручную / Заявка", "callback_data": f"pay_manual:{t['id']}"}])
+        kb.append([{"text": "⬅️ К тарифам", "callback_data": "buy"}])
+        self._send_or_edit(chat_id, message_id, "\n".join(x for x in lines if x), kb, parse_mode="Markdown")
+
+    def _send_invoice(self, chat_id, tg_id, tariff, use_stars):
+        if use_stars:
+            currency = "XTR"
+            provider_token = ""
+            amount = int(tariff.get("price_stars") or 1)
+        else:
+            currency = tariff.get("currency") or "RUB"
+            provider_token = self.cfg.get("payment_provider_token") or ""
+            amount = int(tariff.get("price_fiat") or 1) * 100
+        self.tg.call("sendInvoice", {
+            "chat_id": chat_id,
+            "title": tariff["name"],
+            "description": tariff.get("description") or f"Подписка на {tariff.get('days', 30)} дн.",
+            "payload": f"swg:{tariff['id']}:{tg_id}",
+            "provider_token": provider_token,
+            "currency": currency,
+            "prices": [{"label": tariff["name"], "amount": amount}],
+        })
+
+    def _create_manual_order(self, chat_id, message_id, user, tariff_id):
+        t = next((x for x in (self.cfg.get("tariffs") or []) if x.get("id") == tariff_id), None)
+        if not t:
+            return
+        oid = uuid.uuid4().hex[:10]
+        self.state.data["orders"][oid] = {
+            "tg_id": user["id"],
+            "tg_username": user.get("username") or "",
+            "tg_name": user.get("first_name") or "",
+            "tariff_id": tariff_id,
+            "status": "pending",
+            "created_at": int(time.time()),
+        }
+        self.state.save()
+        note = self.cfg.get("manual_pay_text") or "Заявка отправлена администратору. После подтверждения подписка активируется автоматически."
+        self._send_or_edit(chat_id, message_id, f"🧾 Заявка #{oid} ({t['name']})\n\n{note}",
+                           [[{"text": "⬅️ В меню", "callback_data": "home"}]])
+        uname = f"@{user['username']}" if user.get("username") else str(user["id"])
+        adm_text = f"🔔 Новая заявка #{oid}\nКлиент: {user.get('first_name', '')} ({uname})\nТариф: {t['name']} ({t.get('days', 30)} дн.)"
+        adm_kb = [[
+            {"text": "✅ Подтвердить", "callback_data": f"approve:{oid}"},
+            {"text": "❌ Отклонить", "callback_data": f"reject:{oid}"},
+        ]]
+        for aid in (self.cfg.get("admin_ids") or []):
+            self.tg.call("sendMessage", {"chat_id": int(aid), "text": adm_text, "reply_markup": {"inline_keyboard": adm_kb}})
+
+    def _provision_for_user(self, tg_id, tg_username, tg_name, tariff_id="", days=0):
+        u_rec = (self.state.data.get("users") or {}).get(str(tg_id)) or {}
+        body = {
+            "tg_id": tg_id,
+            "tg_username": tg_username,
+            "tg_name": tg_name,
+            "tariff_id": tariff_id,
+            "token": u_rec.get("token") or "",
+            "unlock_key_b64url": u_rec.get("unlock_key_b64url") or "",
+        }
+        if days:
+            body["days"] = days
+        code, res = self.panel.request("POST", "/api/tg/provision", body)
+        if code != 200 or not res.get("ok"):
+            return None, res.get("error") or "provision failed"
+        d = res["data"]
+        self.state.data["users"][str(tg_id)] = {
+            "user_id": d["user_id"],
+            "token": d["token"],
+            "unlock_key_b64url": d["unlock_key_b64url"],
+            "sub_url": d["sub_url"],
+        }
+        self.state.save()
+        return d, None
+
+    def _notify_provisioned(self, chat_id, tg_id, d):
+        self._sync_menu_button(chat_id, tg_id)
+        sub_url = d.get("sub_url") or ""
+        kb = []
+        btn = _web_app_btn("🚀 Открыть подписку (WebView)", sub_url)
+        if btn:
+            kb.append([btn])
+        kb.append([{"text": "📱 Мои серверы", "callback_data": "sub"}])
+        exp_str = _fmt_date(d.get("expiry"))
+        text = f"✅ Подписка активна до {exp_str}!\nНажмите кнопку ниже, чтобы получить QR-коды и конфиги для ваших устройств."
+        if not btn and sub_url:
+            text += f"\n\nСсылка: {sub_url}"
+        self.tg.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": {"inline_keyboard": kb},
+        })
+
+    def _send_my_sub(self, chat_id, tg_id, message_id=None):
+        code, res = self.panel.request("GET", f"/api/tg/user?tg_id={int(tg_id)}")
+        if code != 200 or not res.get("ok"):
+            kb = [[{"text": "🛒 Купить подписку", "callback_data": "buy"}],
+                  [{"text": "⬅️ Назад", "callback_data": "home"}]]
+            return self._send_or_edit(chat_id, message_id, "У вас пока нет активной подписки.", kb)
+        d = res["data"]
+        u_rec = (self.state.data.get("users") or {}).get(str(tg_id)) or {}
+        sub_url = u_rec.get("sub_url") or ""
+        peers = d.get("peers") or []
+        lines = [
+            f"📱 *Ваша подписка*",
+            f"⏳ Действует до: {_fmt_date(d.get('expiry'))}",
+            f"🖥 Устройств: {len(peers)} / {d.get('max_devices', 3)}",
+        ]
+        if d.get("disabled"):
+            lines.append("⛔ Подписка отключена администратором.")
+        kb = []
+        btn = _web_app_btn("🌐 Открыть страницу подписки", sub_url)
+        if btn:
+            kb.append([btn])
+        if len(peers) < int(d.get("max_devices") or 3):
+            kb.append([{"text": "➕ Добавить сервер / устройство", "callback_data": "add_srv"}])
+        if peers:
+            kb.append([{"text": "🗑 Удалить устройство", "callback_data": "del_list"}])
+        kb.append([{"text": "🔄 Продлить подписку", "callback_data": "buy"}])
+        kb.append([{"text": "⬅️ В меню", "callback_data": "home"}])
+        self._send_or_edit(chat_id, message_id, "\n".join(lines), kb, parse_mode="Markdown")
+
+    def _send_add_server(self, chat_id, message_id):
+        nodes = self.cfg.get("nodes") or []
+        kb = []
+        for n in nodes:
+            for ifc in (n.get("interfaces") or []):
+                lbl = f"{n.get('name', n['node'])} · {ifc['iface']} ({ifc.get('type', 'wg').upper()})"
+                kb.append([{"text": lbl, "callback_data": f"add_dev:{n['node']}:{ifc['iface']}"}])
+        if not kb:
+            text = "Нет доступных серверов."
+        else:
+            text = "🌍 Выберите сервер для нового устройства:"
+        kb.append([{"text": "⬅️ Назад", "callback_data": "sub"}])
+        self._send_or_edit(chat_id, message_id, text, kb)
+
+    def _send_delete_list(self, chat_id, tg_id, message_id):
+        code, res = self.panel.request("GET", f"/api/tg/user?tg_id={int(tg_id)}")
+        peers = (res.get("data") or {}).get("peers") or [] if code == 200 else []
+        kb = [[{"text": f"🗑 {p.get('title', p['id'])}", "callback_data": f"del_dev:{p['id']}"}] for p in peers]
+        kb.append([{"text": "⬅️ Назад", "callback_data": "sub"}])
+        self._send_or_edit(chat_id, message_id, "Выберите устройство для удаления:", kb)
+
+    def _send_or_edit(self, chat_id, message_id, text, kb, parse_mode=None):
+        payload = {"chat_id": chat_id, "text": text, "reply_markup": {"inline_keyboard": kb}}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if message_id:
+            payload["message_id"] = message_id
+            self.tg.call("editMessageText", payload)
+        else:
+            self.tg.call("sendMessage", payload)
+
+    def handle_update(self, upd):
+        if "pre_checkout_query" in upd:
+            pcq = upd["pre_checkout_query"]
+            self.tg.call("answerPreCheckoutQuery", {"pre_checkout_query_id": pcq["id"], "ok": True})
+            return
+
+        if "callback_query" in upd:
+            cq = upd["callback_query"]
+            self.tg.call("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            data = cq.get("data") or ""
+            msg = cq.get("message") or {}
+            chat_id = (msg.get("chat") or {}).get("id")
+            message_id = msg.get("message_id")
+            user = cq.get("from") or {}
+            tg_id = user.get("id")
+            if not chat_id or not tg_id:
+                return
+
+            if data == "home":
+                return self._send_start(chat_id, user)
+            if data == "buy":
+                return self._send_tariffs(chat_id, message_id)
+            if data.startswith("tariff:"):
+                return self._send_tariff_detail(chat_id, message_id, data.split(":", 1)[1])
+            if data.startswith("pay_stars:") or data.startswith("pay_fiat:"):
+                tid = data.split(":", 1)[1]
+                t = next((x for x in (self.cfg.get("tariffs") or []) if x.get("id") == tid), None)
+                if t:
+                    self._send_invoice(chat_id, tg_id, t, use_stars=data.startswith("pay_stars:"))
+                return
+            if data.startswith("pay_manual:"):
+                return self._create_manual_order(chat_id, message_id, user, data.split(":", 1)[1])
+            if data == "sub":
+                return self._send_my_sub(chat_id, tg_id, message_id)
+            if data == "add_srv":
+                return self._send_add_server(chat_id, message_id)
+            if data.startswith("add_dev:"):
+                _, nid, iface = data.split(":", 2)
+                u_rec = (self.state.data.get("users") or {}).get(str(tg_id)) or {}
+                code, res = self.panel.request("POST", "/api/tg/device/add", {
+                    "tg_id": tg_id, "node": nid, "iface": iface,
+                    "unlock_key_b64url": u_rec.get("unlock_key_b64url") or "",
+                })
+                if code == 200 and res.get("ok"):
+                    return self._send_my_sub(chat_id, tg_id, message_id)
+                return self._send_or_edit(chat_id, message_id, f"❌ {res.get('error', 'Ошибка')}",
+                                          [[{"text": "⬅️ Назад", "callback_data": "sub"}]])
+            if data == "del_list":
+                return self._send_delete_list(chat_id, tg_id, message_id)
+            if data.startswith("del_dev:"):
+                pid = data.split(":", 1)[1]
+                self.panel.request("POST", "/api/tg/device/delete", {"tg_id": tg_id, "peer_id": pid})
+                return self._send_my_sub(chat_id, tg_id, message_id)
+            if data == "promo":
+                self.state.data["awaiting_promo"][str(tg_id)] = True
+                self.state.save()
+                return self._send_or_edit(chat_id, message_id, "🎟 Отправьте промокод ответным сообщением:",
+                                          [[{"text": "⬅️ Отмена", "callback_data": "home"}]])
+            if data == "support":
+                txt = self.cfg.get("support_text") or "Для связи с поддержкой обратитесь к администратору."
+                return self._send_or_edit(chat_id, message_id, txt, [[{"text": "⬅️ Назад", "callback_data": "home"}]])
+            if data == "admin" and self.is_admin(tg_id):
+                pending = sum(1 for o in (self.state.data.get("orders") or {}).values() if o.get("status") == "pending")
+                return self._send_or_edit(chat_id, message_id,
+                                          f"🛠 Панель администратора\nОжидающих заявок: {pending}",
+                                          [[{"text": "⬅️ Назад", "callback_data": "home"}]])
+            if (data.startswith("approve:") or data.startswith("reject:")) and self.is_admin(tg_id):
+                act, oid = data.split(":", 1)
+                ord_rec = (self.state.data.get("orders") or {}).get(oid)
+                if not ord_rec or ord_rec.get("status") != "pending":
+                    return self.tg.call("editMessageText", {
+                        "chat_id": chat_id, "message_id": message_id, "text": f"Заявка #{oid} уже обработана."
+                    })
+                if act == "approve":
+                    d, err = self._provision_for_user(
+                        ord_rec["tg_id"], ord_rec.get("tg_username", ""), ord_rec.get("tg_name", ""),
+                        tariff_id=ord_rec.get("tariff_id", ""),
+                    )
+                    if err:
+                        return self.tg.call("sendMessage", {"chat_id": chat_id, "text": f"❌ Ошибка активации #{oid}: {err}"})
+                    ord_rec["status"] = "approved"
+                    self.state.save()
+                    self._notify_provisioned(ord_rec["tg_id"], ord_rec["tg_id"], d)
+                    self.tg.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": f"✅ Заявка #{oid} подтверждена."})
+                else:
+                    ord_rec["status"] = "rejected"
+                    self.state.save()
+                    self.tg.call("sendMessage", {"chat_id": ord_rec["tg_id"], "text": f"❌ Ваша заявка #{oid} отклонена администратором."})
+                    self.tg.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": f"❌ Заявка #{oid} отклонена."})
+                return
+
+        if "message" in upd:
+            msg = upd["message"]
+            chat_id = (msg.get("chat") or {}).get("id")
+            user = msg.get("from") or {}
+            tg_id = user.get("id")
+            if not chat_id or not tg_id:
+                return
+
+            if "successful_payment" in msg:
+                sp = msg["successful_payment"]
+                payload = sp.get("invoice_payload") or ""
+                parts = payload.split(":")
+                tariff_id = parts[1] if len(parts) >= 2 else ""
+                d, err = self._provision_for_user(
+                    tg_id, user.get("username") or "", user.get("first_name") or "", tariff_id=tariff_id
+                )
+                if d:
+                    self._notify_provisioned(chat_id, tg_id, d)
+                else:
+                    self.tg.call("sendMessage", {"chat_id": chat_id, "text": f"❌ Ошибка выдачи подписки: {err}"})
+                return
+
+            text = (msg.get("text") or "").strip()
+            if not text:
+                return
+
+            if text.startswith("/start"):
+                self.state.data["awaiting_promo"].pop(str(tg_id), None)
+                return self._send_start(chat_id, user)
+            if text.startswith("/buy"):
+                return self._send_tariffs(chat_id)
+            if text.startswith("/sub") or text.startswith("/servers"):
+                return self._send_my_sub(chat_id, tg_id)
+            if text.startswith("/admin") and self.is_admin(tg_id):
+                adm_btn = _web_app_btn("🛠 Открыть админ-панель", self.cfg.get("panel_url") or "")
+                kb = [[adm_btn]] if adm_btn else []
+                return self.tg.call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "🛠 Доступ администратора:",
+                    **({"reply_markup": {"inline_keyboard": kb}} if kb else {}),
+                })
+            if self.state.data["awaiting_promo"].pop(str(tg_id), False):
+                self.state.save()
+                u_rec = (self.state.data.get("users") or {}).get(str(tg_id)) or {}
+                code, res = self.panel.request("POST", "/api/tg/promo/redeem", {
+                    "tg_id": tg_id,
+                    "tg_username": user.get("username") or "",
+                    "tg_name": user.get("first_name") or "",
+                    "code": text,
+                    "token": u_rec.get("token") or "",
+                    "unlock_key_b64url": u_rec.get("unlock_key_b64url") or "",
+                })
+                if code == 200 and res.get("ok"):
+                    d = res["data"]
+                    self.state.data["users"][str(tg_id)] = {
+                        "user_id": d["user_id"], "token": d["token"],
+                        "unlock_key_b64url": d["unlock_key_b64url"], "sub_url": d["sub_url"],
+                    }
+                    self.state.save()
+                    return self._notify_provisioned(chat_id, tg_id, d)
+                return self.tg.call("sendMessage", {"chat_id": chat_id, "text": f"❌ {res.get('error', 'Промокод недействителен')}"})
+
+
+def main():
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+    panel = PanelClient(PANEL_URL, SECRET_FILE)
+    state = BotState(STATE_PATH)
+    last_cfg_at = 0.0
+    cfg = {}
+    tg = None
+    commands_set = False
+
+    _log(f"starting (panel={PANEL_URL})")
+    while not _STOP:
+        now = time.monotonic()
+        if now - last_cfg_at >= CONFIG_POLL_S or not cfg:
+            code, res = panel.request("GET", "/api/tg/config", timeout=10)
+            last_cfg_at = now
+            if code == 200 and res.get("ok"):
+                cfg = res["data"]
+                tok = cfg.get("bot_token") or ""
+                if cfg.get("enabled") and tok:
+                    if tg is None or tg.token != tok:
+                        tg = TgApi(tok)
+                        commands_set = False
+                else:
+                    tg = None
+            else:
+                if not cfg:
+                    time.sleep(3)
+                    continue
+
+        if not tg:
+            time.sleep(3)
+            continue
+
+        if not commands_set:
+            tg.call("setMyCommands", {"commands": [
+                {"command": "start", "description": "Главное меню"},
+                {"command": "buy", "description": "Купить подписку"},
+                {"command": "sub", "description": "Моя подписка и серверы"},
+            ]})
+            commands_set = True
+
+        updates = tg.call("getUpdates", {
+            "offset": int(state.data.get("offset") or 0),
+            "timeout": 25,
+            "allowed_updates": ["message", "callback_query", "pre_checkout_query"],
+        }, timeout=35)
+        if updates is None:
+            time.sleep(3)
+            continue
+
+        runner = BotRunner(panel, tg, state, cfg)
+        for upd in updates:
+            uid = upd.get("update_id")
+            try:
+                runner.handle_update(upd)
+            except Exception as e:
+                _log(f"update {uid} error: {e}")
+            if uid is not None:
+                state.data["offset"] = int(uid) + 1
+        if updates:
+            state.save()
+
+
+if __name__ == "__main__":
+    main()
